@@ -8,7 +8,7 @@
 2. **先写测试再写实现。** 先按技术文档 13.1 的表写测试，人确认测试符合文档后，再写实现直到测试通过。
 3. **`schema/`、`actions.yaml`、`.env.example` 只能人改。** 你想改这些文件时，先说明理由，人确认后再动。
 4. **不许在代码里写死模型名、API Key、城市名。** 模型名只从 `.env` 读。
-5. **不许调用 12.3 列出的禁用接口**（SmsManager、AccessibilityService、支付 SDK、READ_CONTACTS、READ_SMS、SYSTEM_ALERT_WINDOW、ACCESS_BACKGROUND_LOCATION 等）。`scripts/forbidden_scan.sh` 不过就不能合并。
+5. **不许调用 12.3 列出的禁用接口**（SmsManager、AccessibilityService、支付 SDK、READ_CONTACTS、READ_SMS、SYSTEM_ALERT_WINDOW、ACCESS_BACKGROUND_LOCATION 等）。2026-11-28 用户确认出门闹钟可新增 `USE_FULL_SCREEN_INTENT`，用途见技术文档 10.5。`scripts/forbidden_scan.sh` 不过就不能合并。
 6. **界面上出现的每一个概率、时间、距离都来自引擎或高德返回值。** 不许让大模型生成数字；文案一律用模板 + 占位符（技术文档 5.4，`app/llm/render.py` 会拦截违规输出）。
 7. **每次说"完成了"，必须贴出实际运行的测试命令和输出。** 没跑过的不算完成。
 
