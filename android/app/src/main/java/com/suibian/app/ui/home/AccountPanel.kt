@@ -2,6 +2,7 @@ package com.suibian.app.ui.home
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
@@ -23,6 +24,7 @@ import com.suibian.app.data.api.AccountApi
 import com.suibian.app.data.api.AccountCredentials
 import com.suibian.app.data.api.AccountSessions
 import com.suibian.app.data.api.rateLimitMessage
+import com.suibian.app.ui.permissions.PermissionCenter
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
@@ -112,14 +114,17 @@ internal fun AccountPanel(viewModel: AccountViewModel) {
 
     val account = session
     LaunchedEffect(account) { if (account != null) open = false }
-    if (account == null) {
-        TextButton(onClick = {
-            viewModel.clearMessage()
-            open = true
-        }, enabled = !state.busy) { Text("登录或注册") }
-    } else {
-        Text("账号 ${account.username}")
-        TextButton(onClick = viewModel::signOut, enabled = !state.busy) { Text("退出登录") }
+    if (account != null) Text("账号 ${account.username}")
+    Row {
+        if (account == null) {
+            TextButton(onClick = {
+                viewModel.clearMessage()
+                open = true
+            }, enabled = !state.busy) { Text("登录或注册") }
+        } else {
+            TextButton(onClick = viewModel::signOut, enabled = !state.busy) { Text("退出登录") }
+        }
+        PermissionCenter(signedIn = account != null)
     }
     if (account != null || !open) {
         state.message?.let { Text(it) }
