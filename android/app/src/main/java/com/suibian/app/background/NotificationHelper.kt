@@ -5,7 +5,11 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.RingtoneManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.suibian.app.MainActivity
@@ -17,6 +21,8 @@ import com.suibian.app.MainActivity
  */
 object NotificationHelper {
     const val CHANNEL_DEPART = "depart"
+    private const val CHANNEL_DEPART_ALARM = "depart_alarm"
+    private const val DEPART_NOTIFICATION_ID = 1
 
     fun canShowDepart(context: Context): Boolean {
         ensureChannels(context)
@@ -41,29 +47,87 @@ object NotificationHelper {
         )
     }
 
-    fun notifyDepart(context: Context, planId: String, title: String, text: String): Boolean {
+    private fun fullScreenAllowed(manager: NotificationManager): Boolean =
+        Build.VERSION.SDK_INT < 34 || manager.canUseFullScreenIntent()
+
+    internal fun fullScreenAllowed(context: Context): Boolean =
+        fullScreenAllowed(context.getSystemService(NotificationManager::class.java))
+
+    internal fun fullScreenSettings(context: Context): Intent =
+        Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT)
+            .setData(Uri.fromParts("package", context.packageName, null))
+
+    internal fun canRingFullScreen(context: Context): Boolean {
         if (!canShowDepart(context)) return false
-        val contentIntent = PendingIntent.getActivity(
-            context,
-            planId.hashCode(),
-            Intent(context, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        val manager = context.getSystemService(NotificationManager::class.java)
+        if (!fullScreenAllowed(manager) || manager.getNotificationChannel(CHANNEL_DEPART).importance <
+            NotificationManager.IMPORTANCE_HIGH
+        ) return false
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_DEPART_ALARM, "出门响铃", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "锁屏出门闹钟，使用系统闹钟音量"
+                setSound(
+                    RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
+                    AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build(),
+                )
+                vibrationPattern = longArrayOf(0, 500, 250, 500)
+            },
         )
-        val notification = NotificationCompat.Builder(context, CHANNEL_DEPART)
+        return manager.getNotificationChannel(CHANNEL_DEPART_ALARM).importance >= NotificationManager.IMPORTANCE_HIGH
+    }
+
+    internal fun notifyDepart(
+        context: Context,
+        planId: String,
+        title: String,
+        text: String,
+        ring: DepartureRing? = null,
+        showRingingSettings: Boolean = false,
+    ): Boolean {
+        if (!canShowDepart(context)) return false
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val fullScreen = ring?.let {
+            PendingIntent.getActivity(context, 0, ringIntent(context, RingingActivity::class.java, it), flags)
+        }
+        val contentIntent = fullScreen ?: PendingIntent.getActivity(
+            context, 0, Intent(context, MainActivity::class.java).setData(Uri.fromParts("suibian-plan", planId, null)), flags,
+        )
+        val notification = NotificationCompat.Builder(context, if (fullScreen == null) CHANNEL_DEPART else CHANNEL_DEPART_ALARM)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentTitle(title)
             .setContentText(text)
             .setContentIntent(contentIntent)
-            .setAutoCancel(true)
+            .setAutoCancel(fullScreen == null)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             // 声明为闹钟类：vivo/OriginOS 的"智能分类"会把无类别的通知判成 !priority 静默拦截
             .setCategory(NotificationCompat.CATEGORY_ALARM)
-            .build()
+            .apply {
+                if (ring != null) {
+                    setFullScreenIntent(checkNotNull(fullScreen), true)
+                }
+                val manager = context.getSystemService(NotificationManager::class.java)
+                if (showRingingSettings && !fullScreenAllowed(manager)) {
+                    addAction(0, "去设置开启响铃", PendingIntent.getActivity(context, 0, fullScreenSettings(context), flags))
+                }
+            }.build()
         try {
-            NotificationManagerCompat.from(context).notify(planId.hashCode(), notification)
+            NotificationManagerCompat.from(context).notify(planId, DEPART_NOTIFICATION_ID, notification)
         } catch (_: SecurityException) {
             return false
         }
         return true
     }
+
+    internal fun cancelDepart(context: Context, planId: String) {
+        NotificationManagerCompat.from(context).cancel(planId, DEPART_NOTIFICATION_ID)
+    }
+
+    private fun ringIntent(context: Context, target: Class<*>, ring: DepartureRing) =
+        Intent(context, target)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            .setData(Uri.fromParts("suibian-ring", ring.planId, "${ring.version}:${ring.triggerAt}"))
+            .putExtra(AlarmScheduler.EXTRA_PLAN_ID, ring.planId)
+            .putExtra(AlarmScheduler.EXTRA_PLAN_VERSION, ring.version)
+            .putExtra(AlarmScheduler.EXTRA_TRIGGER_AT, ring.triggerAt)
+
 }

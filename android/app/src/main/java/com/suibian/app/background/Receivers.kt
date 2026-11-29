@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.app.AlarmManager
+import android.util.Log
 import android.widget.Toast
 import com.suibian.app.BuildConfig
 import dagger.hilt.android.AndroidEntryPoint
@@ -28,10 +29,14 @@ class AlarmReceiver : BroadcastReceiver() {
         val action = intent.action ?: return
         val triggerAt = intent.getLongExtra(AlarmScheduler.EXTRA_TRIGGER_AT, 0)
         val planVersion = intent.getIntExtra(AlarmScheduler.EXTRA_PLAN_VERSION, 0).takeIf { it > 0 }
+        val ringEnabled = intent.getBooleanExtra(AlarmScheduler.EXTRA_RING_ENABLED, false)
+        if (BuildConfig.DEBUG && action == AlarmScheduler.ACTION_DEPART) {
+            Log.i("SuibianAlarm", "Received departure trigger=$triggerAt ring=$ringEnabled")
+        }
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                if (!reminderDelivery.deliver(planId, action, triggerAt, planVersion)) return@launch
+                if (!reminderDelivery.deliver(planId, action, triggerAt, planVersion, ringEnabled)) return@launch
                 if (action == AlarmScheduler.ACTION_TICK && BuildConfig.DEBUG) {
                     withContext(Dispatchers.Main) {
                         Toast.makeText(context, "tick 已触发", Toast.LENGTH_SHORT).show()

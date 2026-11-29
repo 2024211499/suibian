@@ -29,9 +29,13 @@ import java.time.format.DateTimeFormatter
 @Composable
 internal fun DeploymentHistoryScreen(state: DeploymentHistory, viewModel: DeploymentViewModel) {
     var confirmingUndo by rememberSaveable { mutableStateOf<Long?>(null) }
+    var confirmingAlarmUndo by rememberSaveable { mutableStateOf<Long?>(null) }
     val latestCalendarId = calendarUndoCandidate(state.rows)?.id
+    val latestAlarm = state.rows.filter {
+        it.actionType == ActionType.ALARM_SET.name && it.batchId == "deployment:${state.version}:${state.planId}"
+    }.maxByOrNull { it.id }
 
-    BackHandler(enabled = confirmingUndo == null) { viewModel.closeHistory() }
+    BackHandler(enabled = confirmingUndo == null && confirmingAlarmUndo == null) { viewModel.closeHistory() }
     LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
             TextButton(onClick = viewModel::closeHistory, enabled = !state.busy) { Text("返回") }
@@ -56,6 +60,11 @@ internal fun DeploymentHistoryScreen(state: DeploymentHistory, viewModel: Deploy
                             })
                         }
                     }
+                    if (row.id == latestAlarm?.id && row.decision in setOf("done", "failed", "confirmed")) {
+                        TextButton(onClick = { confirmingAlarmUndo = row.id }, enabled = !state.busy) {
+                            Text("撤销出门提醒")
+                        }
+                    }
                 }
             }
         }
@@ -71,6 +80,21 @@ internal fun DeploymentHistoryScreen(state: DeploymentHistory, viewModel: Deploy
                 confirmingUndo = null
                 viewModel.undoCalendar(recordId)
             }) { Text("确认撤销") } },
+        )
+    }
+
+    confirmingAlarmUndo?.let { recordId ->
+        AlertDialog(
+            onDismissRequest = { confirmingAlarmUndo = null },
+            title = { Text("撤销出门提醒？") },
+            text = { Text("取消这次响铃及贪睡。日历事件会继续保留。") },
+            dismissButton = { TextButton(onClick = { confirmingAlarmUndo = null }) { Text("返回") } },
+            confirmButton = {
+                Button(onClick = {
+                    confirmingAlarmUndo = null
+                    viewModel.undoDeparture(recordId)
+                }) { Text("确认撤销提醒") }
+            },
         )
     }
 }

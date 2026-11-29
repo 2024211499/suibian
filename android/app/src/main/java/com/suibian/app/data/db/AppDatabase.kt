@@ -1,5 +1,6 @@
 package com.suibian.app.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -127,6 +128,7 @@ data class AlarmEntity(
     val kind: String,
     val triggerAt: Long,
     val planVersion: Int? = null,
+    @ColumnInfo(defaultValue = "0") val ringEnabled: Boolean = false,
 )
 
 @Dao
@@ -145,12 +147,12 @@ interface AlarmDao {
 
     @Query(
         "DELETE FROM alarm WHERE planId = :planId AND kind = :kind " +
-            "AND triggerAt = :triggerAt AND triggerAt <= :now AND planVersion IS :planVersion " +
+            "AND triggerAt = :triggerAt AND triggerAt <= :now AND planVersion IS :planVersion AND ringEnabled = :ringEnabled " +
             "AND ((planVersion IS NULL AND planId = '$DEBUG_ALARM_PLAN_ID') OR EXISTS " +
             "(SELECT 1 FROM plan WHERE plan.planId = alarm.planId " +
             "AND plan.version = alarm.planVersion AND isCurrent = 1))",
     )
-    suspend fun consume(planId: String, kind: String, triggerAt: Long, now: Long, planVersion: Int?): Int
+    suspend fun consume(planId: String, kind: String, triggerAt: Long, now: Long, planVersion: Int?, ringEnabled: Boolean): Int
 
     @Query(
         "SELECT * FROM alarm WHERE triggerAt > :now AND ((planVersion IS NULL AND planId = '$DEBUG_ALARM_PLAN_ID') OR EXISTS " +
@@ -171,13 +173,19 @@ interface AlarmDao {
 
 @Database(
     entities = [PlanEntity::class, ActionLogEntity::class, AlarmEntity::class],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun planDao(): PlanDao
     abstract fun actionLogDao(): ActionLogDao
     abstract fun alarmDao(): AlarmDao
+}
+
+val MIGRATION_3_4 = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE alarm ADD COLUMN ringEnabled INTEGER NOT NULL DEFAULT 0")
+    }
 }
 
 val MIGRATION_2_3 = object : Migration(2, 3) {

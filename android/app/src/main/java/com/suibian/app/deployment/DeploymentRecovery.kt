@@ -6,7 +6,15 @@ import com.suibian.app.executor.ActionType
 internal val deploymentTypes = listOf(ActionType.CALENDAR_WRITE, ActionType.ALARM_SET)
 internal val unresolvedCalendarWrites = setOf("confirmed", "calendar_review")
 
-internal fun deploymentCanFinalize(rows: List<ActionLogEntity>): Boolean = deploymentTypes.all { type ->
+internal fun deploymentSelection(only: ActionType?, mode: DepartureReminderMode): List<ActionType> =
+    deploymentTypes.filter { type ->
+        (only == null || type == only) && (type != ActionType.ALARM_SET || mode != DepartureReminderMode.NONE)
+    }
+
+internal fun deploymentCanFinalize(
+    rows: List<ActionLogEntity>,
+    mode: DepartureReminderMode = DepartureReminderMode.NOTIFICATION,
+): Boolean = deploymentSelection(null, mode).all { type ->
     rows.filter { it.actionType == type.name }.maxByOrNull { it.id }?.decision == "done"
 }
 

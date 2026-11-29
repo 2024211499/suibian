@@ -127,12 +127,19 @@ class DeploymentViewModel @Inject constructor(private val deployment: PlanDeploy
         }
     }
 
-    fun undoCalendar(recordId: Long) {
+    fun undoCalendar(recordId: Long) = undoAction(recordId, ActionType.CALENDAR_WRITE)
+
+    fun undoDeparture(recordId: Long) = undoAction(recordId, ActionType.ALARM_SET)
+
+    private fun undoAction(recordId: Long, action: ActionType) {
         val history = _history.value?.takeUnless { it.busy } ?: return
         _history.value = history.copy(busy = true, message = null)
         viewModelScope.launch {
             val detail = try {
-                deployment.undoCalendar(history.planId, history.version, recordId).detail
+                when (action) {
+                    ActionType.ALARM_SET -> deployment.undoDeparture(history.planId, history.version, recordId)
+                    else -> deployment.undoCalendar(history.planId, history.version, recordId)
+                }.detail
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -166,23 +173,53 @@ class DeploymentViewModel @Inject constructor(private val deployment: PlanDeploy
     fun preparePreview(only: ActionType? = null, calendarAbsenceConfirmed: Boolean = false) {
         val current = _editor.value ?: return
         if (current.busy) return
-        val preview = runCatching { current.form.toSpec(current.planId, current.version, System.currentTimeMillis()) }
+        val form = current.form
+        val now = System.currentTimeMillis()
+        val previous = deployment.recordedSpec(current.records)
+        val reminderWritten = current.records.any { it.actionType == ActionType.ALARM_SET.name && it.decision == "done" }
+        val canChooseReminder = only != ActionType.CALENDAR_WRITE && !reminderWritten
+        val mode = when {
+            !canChooseReminder -> previous?.reminderMode ?: DepartureReminderMode.NONE
+            only == null && previous?.reminderMode == DepartureReminderMode.NONE -> DepartureReminderMode.NONE
+            else -> DepartureReminderMode.NOTIFICATION
+        }
+        val preview = runCatching {
+            val base = form.toSpec(current.planId, current.version, now, DepartureReminderMode.NONE)
+            val reminder = if (!canChooseReminder && previous != null) {
+                Result.success(previous.reminderAt)
+            } else {
+                runCatching { form.toSpec(current.planId, current.version, now).reminderAt }
+            }
+            DeploymentPreview(
+                base, only, calendarAbsenceConfirmed, mode, canChooseReminder,
+                reminder.getOrNull(), reminder.exceptionOrNull()?.message,
+            )
+        }
         _editor.value = preview.fold(
-            onSuccess = { current.copy(preview = DeploymentPreview(it, only, calendarAbsenceConfirmed), message = null) },
+            onSuccess = { current.copy(preview = it, message = null) },
             onFailure = { current.copy(message = it.message ?: "请检查日期和时段") },
         )
     }
 
     fun dismissPreview() = _editor.update { it?.copy(preview = null) }
 
+    fun chooseReminderMode(mode: DepartureReminderMode) {
+        _editor.update { editor ->
+            val preview = editor?.preview ?: return@update editor
+            if (!preview.canChooseReminder || deploymentSelection(preview.only, mode).isEmpty()) return@update editor
+            editor.copy(preview = preview.copy(reminderMode = mode))
+        }
+    }
+
     fun confirm() {
         val current = _editor.value ?: return
         val preview = current.preview ?: return
+        val spec = preview.confirmedSpec ?: return
         if (current.busy) return
         _editor.value = current.copy(busy = true, preview = null, message = null)
         viewModelScope.launch {
             try {
-                val rows = deployment.confirm(preview.spec, preview.only, preview.calendarAbsenceConfirmed)
+                val rows = deployment.confirm(spec, preview.only, preview.calendarAbsenceConfirmed)
                 _editor.value = current.copy(busy = false, preview = null, records = rows, message = null)
             } catch (e: CancellationException) {
                 throw e
@@ -210,7 +247,22 @@ data class DeploymentEditor(
     val message: String? = null,
 )
 
-data class DeploymentPreview(val spec: DeploymentSpec, val only: ActionType?, val calendarAbsenceConfirmed: Boolean)
+data class DeploymentPreview(
+    val calendarSpec: DeploymentSpec,
+    val only: ActionType?,
+    val calendarAbsenceConfirmed: Boolean,
+    val reminderMode: DepartureReminderMode,
+    val canChooseReminder: Boolean,
+    val reminderAt: Long?,
+    val reminderError: String?,
+) {
+    val confirmedSpec: DeploymentSpec?
+        get() = when {
+            reminderMode == DepartureReminderMode.NONE -> calendarSpec
+            reminderAt == null -> null
+            else -> calendarSpec.copy(reminderAt = reminderAt, reminderMode = reminderMode)
+        }
+}
 
 data class DeploymentHistory(
     val planId: String,

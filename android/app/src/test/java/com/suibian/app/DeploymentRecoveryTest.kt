@@ -4,6 +4,7 @@ import com.suibian.app.data.db.ActionLogEntity
 import com.suibian.app.data.db.PlanOperationLock
 import com.suibian.app.deployment.calendarUndoCandidate
 import com.suibian.app.deployment.deploymentCanFinalize
+import com.suibian.app.deployment.DepartureReminderMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -20,6 +21,13 @@ class DeploymentRecoveryTest {
     fun `receipts allow finalization after process exit without rerunning actions`() {
         assertTrue(deploymentCanFinalize(listOf(row(1, "done"), row(2, "done", "ALARM_SET"))))
         assertFalse(deploymentCanFinalize(listOf(row(1, "done"), row(2, "failed", "ALARM_SET"))))
+    }
+
+    @Test
+    fun `a deliberately skipped reminder can stay pending after a calendar-only deployment`() {
+        val rows = listOf(row(1, "done"), row(2, "pending", "ALARM_SET"))
+        assertTrue(deploymentCanFinalize(rows, DepartureReminderMode.NONE))
+        assertFalse(deploymentCanFinalize(rows, DepartureReminderMode.NOTIFICATION))
     }
 
     @Test

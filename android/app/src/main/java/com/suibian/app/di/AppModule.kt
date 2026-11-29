@@ -1,6 +1,7 @@
 package com.suibian.app.di
 
 import android.content.Context
+import android.util.Log
 import androidx.room.Room
 import com.suibian.app.BuildConfig
 import com.suibian.app.background.AlarmScheduler
@@ -10,6 +11,7 @@ import com.suibian.app.data.api.SuibianApi
 import com.suibian.app.data.db.AppDatabase
 import com.suibian.app.data.db.MIGRATION_1_2
 import com.suibian.app.data.db.MIGRATION_2_3
+import com.suibian.app.data.db.MIGRATION_3_4
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -34,11 +36,21 @@ object AppModule {
     @Provides
     @Singleton
     fun okHttp(sessions: AccountSessions): OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .callTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(40, TimeUnit.SECONDS)
+        .callTimeout(45, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
         .followRedirects(false)
         .addInterceptor(sessions.interceptor())
+        .apply {
+            if (BuildConfig.DEBUG) addInterceptor { chain ->
+                val request = chain.request()
+                val response = chain.proceed(request)
+                val path = request.url.encodedPath
+                if (path in acceptancePaths) Log.i("SuibianApi", "${request.method} $path HTTP ${response.code}")
+                response
+            }
+        }
         .build()
 
     @Provides
@@ -62,7 +74,7 @@ object AppModule {
     @Singleton
     fun appDatabase(@ApplicationContext context: Context): AppDatabase =
         Room.databaseBuilder(context, AppDatabase::class.java, "suibian.db")
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
             .build()
 
     @Provides
@@ -75,4 +87,9 @@ object AppModule {
         @ApplicationContext context: Context,
         alarmDao: com.suibian.app.data.db.AlarmDao,
     ): AlarmScheduler = AlarmScheduler(context, alarmDao)
+
+    private val acceptancePaths = setOf(
+        "/v1/health", "/v1/auth/login", "/v1/auth/register", "/v1/auth/logout",
+        "/v1/parse", "/v1/simulate", "/v1/refresh", "/v1/replan",
+    )
 }

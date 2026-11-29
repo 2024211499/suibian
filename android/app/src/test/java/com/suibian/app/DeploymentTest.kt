@@ -2,16 +2,20 @@ package com.suibian.app
 
 import com.suibian.app.deployment.DeploymentForm
 import com.suibian.app.deployment.DeploymentSpec
+import com.suibian.app.deployment.DepartureReminderMode
+import com.suibian.app.deployment.deploymentSelection
 import com.suibian.app.executor.Action
 import com.suibian.app.executor.ActionGateway
 import com.suibian.app.executor.ActionType
 import com.suibian.app.executor.ExecutionReceipt
 import com.suibian.app.executor.Executor
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Instant
@@ -42,8 +46,30 @@ class DeploymentTest {
     fun `expired reminder is identified independently of a valid calendar event`() {
         val nowAfterReminder = Instant.parse("2026-12-04T23:45:00Z").toEpochMilli()
         val spec: DeploymentSpec = form.toSpec("p1", 3, nowAfterReminder)
-        assertTrue(spec.reminderAt < nowAfterReminder)
+        assertTrue(requireNotNull(spec.reminderAt) < nowAfterReminder)
         assertTrue(spec.endAt > nowAfterReminder)
+    }
+
+    @Test
+    fun `old deployment logs and new previews default to notification only`() {
+        val spec = form.toSpec("p1", 3, now)
+        assertEquals(DepartureReminderMode.NOTIFICATION, spec.reminderMode)
+        val legacy = Json.decodeFromString<DeploymentSpec>(
+            """{"planId":"p1","version":3,"title":"赶课","calendarId":null,"startAt":0,
+                "endAt":1000,"zoneId":"Asia/Shanghai","reminderAt":100}""",
+        )
+        assertEquals(DepartureReminderMode.NOTIFICATION, legacy.reminderMode)
+        val ring = spec.copy(reminderMode = DepartureReminderMode.FULL_SCREEN)
+        assertEquals("\"FULL_SCREEN\"", ring.toAction(ActionType.ALARM_SET, "L2").payload["reminderMode"].toString())
+    }
+
+    @Test
+    fun `skipping reminder works with a missing reminder time and submits only the calendar`() {
+        val skipped = form.copy(reminder = "").toSpec("p1", 3, now, DepartureReminderMode.NONE)
+        assertNull(skipped.reminderAt)
+        assertEquals(listOf(ActionType.CALENDAR_WRITE), deploymentSelection(null, skipped.reminderMode))
+        assertEquals(emptyList<ActionType>(), deploymentSelection(ActionType.ALARM_SET, skipped.reminderMode))
+        assertEquals(listOf(ActionType.ALARM_SET), deploymentSelection(ActionType.ALARM_SET, DepartureReminderMode.FULL_SCREEN))
     }
 
     @Test

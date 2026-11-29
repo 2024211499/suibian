@@ -16,6 +16,8 @@ class ReminderRecoveryTest {
         assertEquals(alarmScheduleIdentity(old), alarmScheduleIdentity(old.copy()))
         assertNotEquals(alarmScheduleIdentity(old), alarmScheduleIdentity(old.copy(triggerAt = 200)))
         assertNotEquals(alarmScheduleIdentity(old), alarmScheduleIdentity(old.copy(planVersion = 2)))
+        assertNotEquals(alarmScheduleIdentity(old), alarmScheduleIdentity(old.copy(ringEnabled = true)))
+        assertEquals("depart:1:100", alarmScheduleIdentity(old))
     }
 
     @Test

@@ -44,6 +44,7 @@ class AlarmScheduler @Inject constructor(
             intent(action, alarm.planId).putExtra(EXTRA_TRIGGER_AT, alarm.triggerAt).apply {
                 data = Uri.fromParts("suibian-alarm", alarm.planId, alarmScheduleIdentity(alarm))
                 alarm.planVersion?.let { putExtra(EXTRA_PLAN_VERSION, it) }
+                putExtra(EXTRA_RING_ENABLED, alarm.ringEnabled)
             },
             flags or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -52,7 +53,7 @@ class AlarmScheduler @Inject constructor(
         Build.VERSION.SDK_INT < 31 || alarmManager.canScheduleExactAlarms()
 
     /** 首次调度和恢复使用同一个系统注册逻辑。 */
-    private fun arm(alarm: AlarmEntity): ReminderSchedule {
+    private fun arm(alarm: AlarmEntity, allowApproximate: Boolean = true): ReminderSchedule {
         val action = kindToAction(alarm.kind)
         val pi = checkNotNull(pendingIntent(action, alarm))
         if (action == ACTION_DEPART) {
@@ -70,7 +71,7 @@ class AlarmScheduler @Inject constructor(
                     if (alarm.planVersion == null) throw e
                 }
             }
-            if (alarm.planVersion == null) return ReminderSchedule.PERMISSION_REQUIRED
+            if (alarm.planVersion == null || !allowApproximate) return ReminderSchedule.PERMISSION_REQUIRED
         } else if (canExact()) {
             alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, alarm.triggerAt, pi)
             return ReminderSchedule.EXACT
@@ -83,19 +84,23 @@ class AlarmScheduler @Inject constructor(
     suspend fun scheduleDepartAlarm(triggerAtMillis: Long, planId: String): Boolean =
         schedule(AlarmEntity(planId, KIND_DEPART, triggerAtMillis)) == ReminderSchedule.EXACT
 
-    suspend fun schedulePlanDepart(triggerAtMillis: Long, planId: String, version: Int): ReminderSchedule =
-        schedule(AlarmEntity(planId, KIND_DEPART, triggerAtMillis, planVersion = version))
+    suspend fun schedulePlanDepart(
+        triggerAtMillis: Long, planId: String, version: Int, ringEnabled: Boolean = false,
+    ): ReminderSchedule = schedule(AlarmEntity(planId, KIND_DEPART, triggerAtMillis, version, ringEnabled))
+
+    internal suspend fun scheduleSnooze(triggerAt: Long, planId: String, version: Int): ReminderSchedule =
+        schedule(AlarmEntity(planId, KIND_DEPART, triggerAt, version, ringEnabled = true), allowApproximate = false)
 
     /** 监控期 tick 唤醒。无精确权限时降级为 10 分钟窗口（返回 false，界面提示"提醒可能晚几分钟"）。 */
     suspend fun scheduleTickAlarm(triggerAtMillis: Long, planId: String): Boolean =
         schedule(AlarmEntity(planId, KIND_TICK, triggerAtMillis)) == ReminderSchedule.EXACT
 
-    private suspend fun schedule(alarm: AlarmEntity): ReminderSchedule = scheduleLock.withLock {
+    private suspend fun schedule(alarm: AlarmEntity, allowApproximate: Boolean = true): ReminderSchedule = scheduleLock.withLock {
         if (alarm.triggerAt <= System.currentTimeMillis()) return@withLock ReminderSchedule.EXPIRED
         val previous = alarmDao.byKind(alarm.planId, alarm.kind)
         alarmDao.upsert(alarm)
         try {
-            val result = arm(alarm)
+            val result = arm(alarm, allowApproximate)
             if (result == ReminderSchedule.PERMISSION_REQUIRED) {
                 restoreRow(alarm, previous)
                 if (alarm != previous) cancelScheduled(alarm)
@@ -119,6 +124,14 @@ class AlarmScheduler @Inject constructor(
         listOf(KIND_DEPART, KIND_TICK).mapNotNull { alarmDao.byKind(planId, it) }.forEach(::cancelScheduled)
         alarmDao.deleteByPlanId(planId)
         listOf(ACTION_DEPART, ACTION_TICK).forEach { action -> cancelLegacy(planId, action) }
+    }
+
+    internal suspend fun cancelDeparture(planId: String, version: Int) = scheduleLock.withLock {
+        val alarm = alarmDao.byKind(planId, KIND_DEPART) ?: return@withLock
+        if (alarm.planVersion != version) return@withLock
+        alarmDao.deleteByKind(planId, KIND_DEPART)
+        cancelScheduled(alarm)
+        cancelLegacy(planId, ACTION_DEPART)
     }
 
     private fun cancelScheduled(alarm: AlarmEntity) {
@@ -156,14 +169,14 @@ class AlarmScheduler @Inject constructor(
         }
     }
 
-    suspend fun consume(planId: String, action: String, triggerAt: Long, planVersion: Int?): Boolean =
+    suspend fun consume(planId: String, action: String, triggerAt: Long, planVersion: Int?, ringEnabled: Boolean): Boolean =
         scheduleLock.withLock {
             val kind = when (action) {
                 ACTION_DEPART -> KIND_DEPART
                 ACTION_TICK -> KIND_TICK
                 else -> return@withLock false
             }
-            alarmDao.consume(planId, kind, triggerAt, System.currentTimeMillis(), planVersion) == 1
+            alarmDao.consume(planId, kind, triggerAt, System.currentTimeMillis(), planVersion, ringEnabled) == 1
         }
 
     private fun kindToAction(kind: String) = when (kind) {
@@ -177,6 +190,7 @@ class AlarmScheduler @Inject constructor(
         const val EXTRA_PLAN_ID = "plan_id"
         const val EXTRA_TRIGGER_AT = "trigger_at"
         const val EXTRA_PLAN_VERSION = "plan_version"
+        const val EXTRA_RING_ENABLED = "ring_enabled"
         const val KIND_DEPART = "depart"
         const val KIND_TICK = "tick"
     }
@@ -187,7 +201,7 @@ enum class ReminderSchedule { EXACT, APPROXIMATE, PERMISSION_REQUIRED, EXPIRED, 
 internal const val REMINDER_WINDOW_MILLIS = 10 * 60_000L
 
 internal fun alarmScheduleIdentity(alarm: AlarmEntity): String =
-    "${alarm.kind}:${alarm.planVersion ?: 0}:${alarm.triggerAt}"
+    "${alarm.kind}:${alarm.planVersion ?: 0}:${alarm.triggerAt}" + if (alarm.ringEnabled) ":ring" else ""
 
 /** 恢复规则（纯函数，可 JVM 单测）：只重放还没到点的闹钟。 */
 object AlarmRebuild {

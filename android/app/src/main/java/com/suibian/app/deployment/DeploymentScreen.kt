@@ -1,6 +1,7 @@
 package com.suibian.app.deployment
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -13,8 +14,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -24,15 +28,19 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
@@ -40,6 +48,10 @@ import com.suibian.app.background.NotificationHelper
 import com.suibian.app.data.db.ActionLogEntity
 import com.suibian.app.executor.ActionType
 import com.suibian.app.executor.DEFAULT_CALENDAR_REMINDER_MINUTES
+import com.suibian.app.ui.permissions.VIVO_BACKGROUND_SETTING
+import com.suibian.app.ui.permissions.VIVO_LOCK_SCREEN_SETTING
+import com.suibian.app.ui.permissions.appPermissionDetails
+import com.suibian.app.ui.permissions.isVivoAlarmDevice
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -57,6 +69,13 @@ fun DeploymentScreen(state: DeploymentEditor, viewModel: DeploymentViewModel) {
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         notificationGranted = it
     }
+    var fullScreenGranted by remember {
+        mutableStateOf(NotificationHelper.fullScreenAllowed(context))
+    }
+    val alarmSettings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        fullScreenGranted = NotificationHelper.fullScreenAllowed(context)
+    }
+    val appDetails = appPermissionDetails(context)
     var showCalendars by rememberSaveable { mutableStateOf(false) }
     val selectedCalendar = state.calendars.firstOrNull { it.id == state.form.calendarId }
     val calendarLabel = selectedCalendar?.name ?: "选择目标日历"
@@ -149,29 +168,88 @@ fun DeploymentScreen(state: DeploymentEditor, viewModel: DeploymentViewModel) {
     }
 
     state.preview?.let { review ->
-        val shownForm = review.spec.toForm()
+        val shownForm = review.calendarSpec.toForm()
+        val reminderChoice = review.reminderMode
+        val spec = review.confirmedSpec
+        val canConfirm = spec != null && (reminderChoice != DepartureReminderMode.NONE ||
+            selectedCalendar != null || calendarWritten)
         AlertDialog(
             onDismissRequest = viewModel::dismissPreview,
             title = { Text(if (review.calendarAbsenceConfirmed) "确认原事件不存在" else "确认部署动作") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Text(shownForm.title)
                     Text("${shownForm.date} ${shownForm.start}–${shownForm.end} · ${shownForm.zone}")
                     if (review.only != ActionType.ALARM_SET) {
                         Text(if (selectedCalendar == null) "日历未选定，日历动作将标为未执行" else "写入一条日历事件 · ${selectedCalendar.name}")
-                         if (selectedCalendar != null) {
-                             val minutes = review.spec.calendarReminderMinutes ?: DEFAULT_CALENDAR_REMINDER_MINUTES
-                             Text(if (minutes == 0L) "日历提醒 · 开始时" else "日历提醒 · 开始前 ${minutes} 分钟")
-                         }
+                        if (selectedCalendar != null) {
+                            val minutes = review.calendarSpec.calendarReminderMinutes ?: DEFAULT_CALENDAR_REMINDER_MINUTES
+                            Text(if (minutes == 0L) "日历提醒 · 开始时" else "日历提醒 · 开始前 ${minutes} 分钟")
+                        }
                     }
                     if (review.calendarAbsenceConfirmed) Text("请先在系统日历检查是否还有这条行程。确认没有后再重新写入。")
-                    if (review.only != ActionType.CALENDAR_WRITE) Text("出门提醒 ${shownForm.reminder}")
+                    if (review.only != ActionType.CALENDAR_WRITE) {
+                        val time = spec?.toForm()?.reminder?.takeIf { it.isNotBlank() }
+                        Text(if (time == null) "出门提醒" else "出门提醒 $time", style = MaterialTheme.typography.titleSmall)
+                        if (review.canChooseReminder) {
+                            Column(Modifier.selectableGroup()) {
+                                DepartureReminderMode.entries
+                                    .filter { deploymentSelection(review.only, it).isNotEmpty() }
+                                    .forEach { mode ->
+                                        Row(
+                                            Modifier.fillMaxWidth().selectable(
+                                                selected = reminderChoice == mode,
+                                                onClick = { viewModel.chooseReminderMode(mode) },
+                                                role = Role.RadioButton,
+                                            ).padding(vertical = 8.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            RadioButton(selected = reminderChoice == mode, onClick = null)
+                                            Text(departureReminderLabel(mode))
+                                        }
+                                    }
+                            }
+                        } else {
+                            Text(departureReminderLabel(reminderChoice))
+                        }
+                        if (reminderChoice == DepartureReminderMode.FULL_SCREEN) {
+                            if (!fullScreenGranted) {
+                                Text("全屏通知未授权。当前设置下会发送普通通知。", style = MaterialTheme.typography.bodySmall)
+                                TextButton(onClick = {
+                                    try {
+                                        alarmSettings.launch(NotificationHelper.fullScreenSettings(context))
+                                    } catch (_: ActivityNotFoundException) {
+                                        alarmSettings.launch(appDetails)
+                                    }
+                                }) { Text("开启全屏通知") }
+                            }
+                            if (isVivoAlarmDevice(Build.MANUFACTURER, Build.BRAND)) {
+                                Text("vivo / iQOO 锁屏响铃需检查两项系统设置。", style = MaterialTheme.typography.bodySmall)
+                                Text(VIVO_BACKGROUND_SETTING, style = MaterialTheme.typography.bodySmall)
+                                Text(VIVO_LOCK_SCREEN_SETTING, style = MaterialTheme.typography.bodySmall)
+                                TextButton(onClick = { alarmSettings.launch(appDetails) }) { Text("打开随变应用信息") }
+                            }
+                        }
+                        if (reminderChoice != DepartureReminderMode.NONE && spec == null) {
+                            Text(review.reminderError ?: "请检查出门提醒时间。", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
                 }
             },
             dismissButton = { TextButton(onClick = viewModel::dismissPreview) { Text("取消部署") } },
-            confirmButton = { Button(onClick = viewModel::confirm) { Text("确认部署") } },
+            confirmButton = { Button(onClick = viewModel::confirm, enabled = canConfirm) { Text("确认部署") } },
         )
     }
+}
+
+private fun departureReminderLabel(mode: DepartureReminderMode) = when (mode) {
+    DepartureReminderMode.NOTIFICATION -> "普通出门通知"
+    DepartureReminderMode.FULL_SCREEN -> "全屏响铃闹钟"
+    DepartureReminderMode.NONE -> "不设置出门提醒"
 }
 
 @Composable
