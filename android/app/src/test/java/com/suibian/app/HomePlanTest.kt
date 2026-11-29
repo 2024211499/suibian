@@ -2,8 +2,10 @@ package com.suibian.app
 
 import com.suibian.app.ui.home.HomePlan
 import com.suibian.app.ui.home.HomeState
+import com.suibian.app.ui.home.ParseResponse
 import com.suibian.app.ui.home.PlanInspection
 import com.suibian.app.ui.home.RainComparison
+import com.suibian.app.ui.home.formatPlanArrival
 import com.suibian.app.ui.home.parseDepartureMinute
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -131,9 +133,91 @@ class HomePlanTest {
         assertEquals(0.4, comparison.after.probability, 0.0)
         val impact = comparison.affected.single()
         assertEquals("n1", impact.node)
-        assertEquals(438.5, impact.before.arrivalP90, 0.0)
-        assertEquals(461.2, impact.after.arrivalP90, 0.0)
+        assertEquals(438.5, requireNotNull(impact.before.arrivalP90), 0.0)
+        assertEquals(461.2, requireNotNull(impact.after.arrivalP90), 0.0)
         assertEquals(emptyList<Any>(), comparison.options)
+    }
+
+    @Test
+    fun `inspection retains evidence and renders null and cross-day arrivals`() {
+        val inspection = PlanInspection.from(
+            objectFrom("""{
+                "sim":{"p_all":0.0,"depart_by":null,"weakest":null,"per_node":[
+                    {"node":"n1","arrive_p90":1480.5,"slack_p50":-6},
+                    {"node":"n2","arrive_p90":null,"slack_p50":null},
+                    {"node":"n3","arrive_p90":"07:52"}
+                ]},
+                "evidence":{"labels":[{"field":"e1.eta_min","tag":"amap_route"}]}
+            }"""),
+            json,
+        )
+        assertNull(inspection.departBy)
+        assertEquals("n1", inspection.perNode[0].node)
+        assertEquals(-6.0, requireNotNull(inspection.perNode[0].slackP50), 0.0)
+        assertEquals("第 2 天 00:41", formatPlanArrival(inspection.perNode[0].arrivalP90))
+        assertEquals("未知", formatPlanArrival(inspection.perNode[1].arrivalP90))
+        assertNull(inspection.perNode[1].slackP50)
+        assertEquals("07:52", formatPlanArrival(inspection.perNode[2].arrivalP90))
+        assertEquals("amap_route", inspection.sources.single().tag)
+    }
+
+    @Test
+    fun `a null replan arrival still shows the comparison`() {
+        val result = json.decodeFromJsonElement<RainComparison>(objectFrom("""{
+            "base_version":1,"before":{"p_all":1.0},"after":{"p_all":0.0},
+            "affected":[{"node":"n1","before":{"arrive_p90":"07:52"},"after":{"arrive_p90":null}}],
+            "options":[]
+        }"""))
+        assertEquals("07:52", formatPlanArrival(result.affected.single().before.arrivalP90))
+        assertNull(result.affected.single().after.arrivalP90)
+    }
+
+    @Test
+    fun `a spoken destination is visible even when the server has no route`() {
+        val old = HomePlan.from(objectFrom("""{"plan_id":"old","nodes":[],"edges":[]}"""), json)
+        val inspection = PlanInspection(1.0)
+        val previous = HomeState().withPlan(old, isSaved = true).copy(inspection = inspection)
+        val parsed = json.decodeFromJsonElement<ParseResponse>(objectFrom("""{
+            "draft_plan":null,
+            "intent":{"origin":null,"must":[{"text":"我想去国家博物馆","keyword":"国家博物馆"}]},
+            "questions":["请补充起点","几点出发？"]
+        }"""))
+        val updated = previous.withParseResponse(parsed, json)
+        assertEquals("国家博物馆", updated.parseIntent?.activities?.single()?.label)
+        assertNull(updated.notice)
+        assertEquals(previous, updated.copy(parseIntent = null))
+    }
+
+    @Test
+    fun `an activity without a named place still yields a goal instead of a fake draft`() {
+        val parsed = json.decodeFromJsonElement<ParseResponse>(objectFrom("""{
+            "draft_plan":null,"intent":{"must":[{"text":"和同学吃饭","keyword":null}]},
+            "questions":["在哪儿吃？"]
+        }"""))
+        val result = HomeState().withParseResponse(parsed, json)
+        assertEquals("和同学吃饭", result.parseIntent?.activities?.single()?.label)
+        assertNull(result.plan)
+        assertEquals(false, result.saved)
+    }
+
+    @Test
+    fun `confirming a candidate requires the same graph version and result`() {
+        val old = HomePlan.from(objectFrom("""{"plan_id":"same","version":1,"nodes":[],"edges":[]}"""), json)
+        val result = json.decodeFromJsonElement<RainComparison>(objectFrom("""{
+            "base_version":1,"before":{"p_all":1.0},"after":{"p_all":1.0},"affected":[],
+            "options":[{"option_id":"keep_route","sim":{"p_all":1.0},"plan_after":{
+                "plan_id":"same","version":2,"status":"REPLANNING","nodes":[],"edges":[],"future":{"preserved":true}
+            }}]
+        }"""))
+        val state = HomeState().withPlan(old, isSaved = true).copy(rain = result)
+        val candidate = requireNotNull(state.rainCandidate(old, result, "keep_route", json))
+        assertEquals(2, candidate.summary.version)
+        assertEquals("DRAFT", candidate.summary.status)
+        assertEquals("DRAFT", candidate.toEntity(0).status)
+        assertEquals(objectFrom("""{"preserved":true}"""), candidate.graph["future"])
+        assertNull(state.rainCandidate(old, result.copy(), "keep_route", json))
+        assertNull(state.withPlan(candidate, isSaved = true).rainCandidate(old, result, "keep_route", json))
+        assertNull(state.copy(saved = false).rainCandidate(old, result, "keep_route", json))
     }
 
     private fun objectFrom(value: String): JsonObject = json.parseToJsonElement(value).jsonObject

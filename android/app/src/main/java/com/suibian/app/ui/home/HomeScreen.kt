@@ -83,15 +83,28 @@ fun HomeScreen(
         OutlinedTextField(
             value = input,
             onValueChange = { input = it },
+            enabled = !state.planBusy,
             modifier = Modifier.fillMaxWidth(),
             label = { Text("说一句话") },
             placeholder = { Text("例如：明早8点三教上课") },
             minLines = 2,
         )
-        Button(onClick = { viewModel.parse(input) }, enabled = input.isNotBlank() && !state.planBusy) {
-            Text("录入计划")
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Button(onClick = { viewModel.parse(input) }, enabled = input.isNotBlank() && !state.planBusy) {
+                Text("录入计划")
+            }
+            if (state.canCancelRequest) {
+                TextButton(onClick = viewModel::cancelPlanRequest) { Text("取消请求") }
+            }
         }
         state.notice?.let { Text(it) }
+        state.parseIntent?.let { intent ->
+            Text("识别到的目的", style = MaterialTheme.typography.titleMedium)
+            intent.activities.filter { it.label.isNotEmpty() }.distinctBy { it.label }.forEach { activity ->
+                Text(activity.label)
+            }
+            Text("路线暂未生成。", style = MaterialTheme.typography.bodySmall)
+        }
         state.plan?.let { plan ->
             key(plan.summary.id, plan.summary.version) {
                 HomePlanCard(
@@ -129,6 +142,6 @@ fun HomeScreen(
         message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
 
         // TODO(W4): 生成进度页入口（SSE）
-        // TODO(W5): 截图导入、复盘卡、画像页、授权中心入口
+        // TODO(W5): 截图导入、复盘卡、画像页
     }
 }

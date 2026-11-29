@@ -31,7 +31,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import java.text.NumberFormat
-import java.time.LocalTime
 import kotlin.math.roundToInt
 
 @Composable
@@ -41,13 +40,21 @@ internal fun HomePlanCard(
 ) {
     var expanded by rememberSaveable { mutableStateOf(true) }
     var editingDeparture by rememberSaveable { mutableStateOf(false) }
+    var pendingOption by remember(state.rain) { mutableStateOf<RainOption?>(null) }
     val inspectionAnchor = remember { BringIntoViewRequester() }
+    val weatherAnchor = remember { BringIntoViewRequester() }
     val rainAnchor = remember { BringIntoViewRequester() }
 
     LaunchedEffect(state.inspection) {
         if (expanded && state.inspection != null) {
             withFrameNanos { }
             inspectionAnchor.bringIntoView()
+        }
+    }
+    LaunchedEffect(state.weatherInspection) {
+        if (expanded && state.weatherInspection != null) {
+            withFrameNanos { }
+            weatherAnchor.bringIntoView()
         }
     }
     LaunchedEffect(state.rain) {
@@ -70,8 +77,19 @@ internal fun HomePlanCard(
             if (!expanded) return@Column
 
             plan.summary.nodes.forEach { stop ->
-                val latest = stop.window?.latest
+                val deadlines = plan.summary.constraints
+                    .filter { it.type == "arrive_by" && it.node == stop.id }
+                    .mapNotNull { it.time }
+                val latest = (deadlines + listOfNotNull(stop.window?.latest)).minOrNull()
                 Text(if (latest == null) stop.name else "${stop.name} · 最晚 $latest")
+            }
+            plan.summary.edges.forEach { leg ->
+                val details = listOfNotNull(
+                    leg.etaMinutes?.let { "${it.roundToInt()} 分钟" },
+                    leg.distanceMeters?.let { "${it.roundToInt()} 米" },
+                    leg.source?.let { sourceLabel(it.tag) },
+                )
+                if (details.isNotEmpty()) Text("路段 · ${details.joinToString(" · ")}")
             }
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("试算出发时间 ${formatMinute(state.departureMinute)}", Modifier.weight(1f))
@@ -84,6 +102,13 @@ internal fun HomePlanCard(
                 }
                 Button(onClick = viewModel::inspectPlan, enabled = !state.planBusy) { Text("体检") }
             }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(onClick = viewModel::inspectWeather, enabled = !state.planBusy) { Text("天气体检") }
+                TextButton(onClick = viewModel::refreshRoutes, enabled = !state.planBusy && plan.summary.edges.isNotEmpty()) {
+                    Text("刷新天气和路线")
+                }
+            }
+            state.routeRefresh?.let { RefreshResults(it, plan) }
             if (state.saved) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     TextButton(onClick = onDeploy, enabled = !state.planBusy) { Text("部署到日历和提醒") }
@@ -100,8 +125,12 @@ internal fun HomePlanCard(
                     modifier = Modifier.bringIntoViewRequester(inspectionAnchor),
                 )
             }
+            state.weatherInspection?.let { result ->
+                WeatherInspectionResults(result, plan, state, viewModel::followWeatherRecommendation,
+                    Modifier.bringIntoViewRequester(weatherAnchor))
+            }
 
-            Text("降雨模拟", style = MaterialTheme.typography.titleMedium)
+            Text("路段延误", style = MaterialTheme.typography.titleMedium)
             Text("按手动设定的首段延误试算。", style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 rainDelayChoices.forEach { minutes ->
@@ -113,17 +142,35 @@ internal fun HomePlanCard(
                     )
                 }
             }
-            Button(onClick = viewModel::simulateRain, enabled = !state.planBusy) { Text("模拟降雨") }
+            Button(onClick = viewModel::simulateRain, enabled = !state.planBusy) { Text("模拟延误") }
             state.rain?.let { comparison ->
                 RainResults(
                     comparison = comparison,
                     plan = plan.summary,
                     state = state,
                     onTryEarlier = viewModel::simulateRainEarlier,
+                    onReview = { pendingOption = it },
                     modifier = Modifier.bringIntoViewRequester(rainAnchor),
                 )
             }
         }
+    }
+
+    val comparison = state.rain
+    val option = pendingOption
+    if (comparison != null && option != null) {
+        AlertDialog(
+            onDismissRequest = { pendingOption = null },
+            title = { Text("采用这个方案？") },
+            text = { Text("将新版本保存到本机。达成把握 ${formatProbability(option.sim.probability)}。") },
+            dismissButton = { TextButton(onClick = { pendingOption = null }) { Text("取消") } },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingOption = null
+                    viewModel.applyRainOption(plan, comparison, option.id)
+                }, enabled = !state.planBusy) { Text("确认采用") }
+            },
+        )
     }
 
     if (editingDeparture) {
@@ -135,6 +182,78 @@ internal fun HomePlanCard(
                 editingDeparture = false
             },
         )
+    }
+}
+
+@Composable
+private fun RefreshResults(refresh: RouteRefreshDetails, plan: HomePlan) {
+    val weather = refresh.weather
+    Text("刷新结果 · 起点天气", style = MaterialTheme.typography.titleSmall)
+    Text(when (weather.status) {
+        "ok" -> "起点预报已更新"
+        "partial" -> "起点预报部分可用"
+        else -> "起点预报暂不可用"
+    })
+    weather.hourlyPrecipitation?.let { Text("小时降水量 · $it 毫米") }
+    weather.precipFrom?.let { Text("预测开始降雨 · $it") }
+    Text(when (weather.bikeAvailable) {
+        true -> "当前天气规则允许骑行"
+        false -> "当前天气规则限制骑行"
+        null -> "骑行条件未知"
+    })
+    if (weather.attributions.isNotEmpty()) Text("天气来源 · ${weather.attributions.joinToString("、")}")
+    weather.warnings.mapNotNull { it.title }.forEach { Text(it) }
+    Text("已刷新 ${plan.summary.edges.size - refresh.unrefreshedEdges.size} 条路段 · ${refresh.changed.size} 条数值变化")
+    if (refresh.unrefreshedEdges.isNotEmpty()) {
+        Text("以下路段沿用上次数据 · ${refresh.unrefreshedEdges.joinToString("、")}")
+    }
+    refresh.errors.forEach { error ->
+        val label = when (error.field) {
+            "hourly" -> "小时预报"
+            "minutely" -> "分钟预报"
+            "warning" -> "天气预警"
+            else -> error.field
+        }
+        Text("$label · ${error.code}", style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun WeatherInspectionResults(
+    result: WeatherInspection,
+    plan: HomePlan,
+    state: HomeState,
+    onUseRecommendation: () -> Unit,
+    modifier: Modifier,
+) {
+    val weather = result.weather
+    Text("天气体检结果", modifier, style = MaterialTheme.typography.titleMedium)
+    Text(when (weather.status) {
+        "applied" -> "已按各路段出发时的预报复算。"
+        "blocked" -> "当前预报会限制部分路段，请核对出发时间或交通方式。"
+        "partial" -> "天气资料只覆盖部分路段或时段。可以重新查询或选择普通体检。"
+        else -> "天气资料暂不可用。可以重新查询或选择普通体检。"
+    })
+    if (weather.blockedEdges.isNotEmpty()) {
+        val labels = weather.blockedEdges.map { id ->
+            val leg = plan.summary.edges.firstOrNull { it.id == id }
+            val from = plan.summary.nodes.firstOrNull { it.id == leg?.from }?.name
+            val to = plan.summary.nodes.firstOrNull { it.id == leg?.to }?.name
+            if (from != null && to != null) "$from → $to" else id
+        }
+        Text("受限制路段 · ${labels.joinToString("、")}")
+    }
+    if (weather.bikeAvailable != null || plan.summary.edges.any { it.mode in setOf("bike", "ebike") }) {
+        Text(when (weather.bikeAvailable) {
+            true -> "当前天气规则允许骑行"
+            false -> "当前天气规则限制骑行"
+            null -> "骑行条件未知"
+        })
+    }
+    val attributions = weather.sources.values.flatMap { it.attributions }.distinct()
+    if (attributions.isNotEmpty()) Text("天气来源 · ${attributions.joinToString("、")}")
+    result.inspection?.let { inspection ->
+        InspectionResults(inspection, plan.summary, state.departureMinute, state.planBusy, onUseRecommendation, Modifier)
     }
 }
 
@@ -192,6 +311,13 @@ private fun InspectionResults(
         }
     }
     plan.nodes.firstOrNull { it.id == result.weakest?.node }?.let { Text("最薄弱环节是${it.name}") }
+    result.perNode.forEach { prediction ->
+        val stop = plan.nodes.firstOrNull { it.id == prediction.node } ?: return@forEach
+        val slack = prediction.slackP50?.let { "${it.roundToInt()} 分钟" } ?: "未知"
+        Text("${stop.name} · 较保守到达 ${formatPlanArrival(prediction.arrivalP90)} · 余量 $slack")
+    }
+    val sourceNames = result.sources.map { sourceLabel(it.tag) }.distinct()
+    if (sourceNames.isNotEmpty()) Text("推演输入来源 · ${sourceNames.joinToString("、")}")
 }
 
 @Composable
@@ -200,6 +326,7 @@ private fun RainResults(
     plan: PlanSummary,
     state: HomeState,
     onTryEarlier: () -> Unit,
+    onReview: (RainOption) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val before = formatProbability(comparison.before.probability)
@@ -212,15 +339,19 @@ private fun RainResults(
     if (comparison.affected.isEmpty()) Text("引擎未报告受影响的环节")
     comparison.affected.forEach { impact ->
         val name = plan.nodes.firstOrNull { it.id == impact.node }?.name ?: impact.node
-        val previous = impact.before.arrivalP90.roundToInt()
-        val updated = impact.after.arrivalP90.roundToInt()
-        val difference = updated - previous
-        val change = when {
-            difference > 0 -> "，推迟 $difference 分钟"
-            difference < 0 -> "，提前 ${-difference} 分钟"
-            else -> ""
+        val previous = impact.before.arrivalP90
+        val updated = impact.after.arrivalP90
+        val change = if (previous != null && updated != null) {
+            val difference = updated.roundToInt() - previous.roundToInt()
+            when {
+                difference > 0 -> "，推迟 $difference 分钟"
+                difference < 0 -> "，提前 ${-difference} 分钟"
+                else -> ""
+            }
+        } else {
+            ""
         }
-        Text("$name · 较保守到达 ${formatMinute(previous)} → ${formatMinute(updated)}$change")
+        Text("$name · 较保守到达 ${formatPlanArrival(previous)} → ${formatPlanArrival(updated)}$change")
     }
     if (comparison.options.isEmpty()) {
         Text("当前没有达到目标把握的方案")
@@ -235,6 +366,9 @@ private fun RainResults(
     comparison.options.forEachIndexed { index, option ->
         val label = if (option.id == "keep_route") "可保留原路线" else "调整方案 ${index + 1}"
         Text("$label · 达成把握 ${formatProbability(option.sim.probability)}")
+        if (state.saved && option.planAfter != null) {
+            TextButton(onClick = { onReview(option) }, enabled = !state.planBusy) { Text("查看采用确认") }
+        }
     }
 }
 
@@ -242,8 +376,10 @@ private fun formatProbability(value: Double) = NumberFormat.getPercentInstance()
     maximumFractionDigits = 2
 }.format(value)
 
-private fun formatMinute(minute: Int): String {
-    val day = Math.floorDiv(minute, 1440)
-    val time = LocalTime.ofSecondOfDay(Math.floorMod(minute, 1440) * 60L)
-    return if (day == 0) time.toString() else "第 ${day + 1} 天 $time"
+private fun sourceLabel(tag: String): String = when (tag) {
+    "amap_route" -> "高德路线"
+    "default" -> "默认估计"
+    "estimated" -> "估算"
+    "user" -> "用户输入"
+    else -> tag
 }
