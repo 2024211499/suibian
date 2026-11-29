@@ -12,6 +12,7 @@ import com.suibian.app.data.db.AppDatabase
 import com.suibian.app.data.db.MIGRATION_1_2
 import com.suibian.app.data.db.MIGRATION_2_3
 import com.suibian.app.data.db.MIGRATION_3_4
+import com.suibian.app.data.db.MIGRATION_4_5
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -74,7 +75,7 @@ object AppModule {
     @Singleton
     fun appDatabase(@ApplicationContext context: Context): AppDatabase =
         Room.databaseBuilder(context, AppDatabase::class.java, "suibian.db")
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
             .build()
 
     @Provides
@@ -89,7 +90,7 @@ object AppModule {
     ): AlarmScheduler = AlarmScheduler(context, alarmDao)
 
     private val acceptancePaths = setOf(
-        "/v1/health", "/v1/auth/login", "/v1/auth/register", "/v1/auth/logout",
+        "/v1/health", "/v1/auth/login", "/v1/auth/register", "/v1/auth/me", "/v1/auth/logout",
         "/v1/parse", "/v1/simulate", "/v1/refresh", "/v1/replan",
     )
 }

@@ -54,11 +54,12 @@ class CalendarWriterExecutor @Inject constructor(@ApplicationContext private val
         if ((action.payload["calendarId"] as? JsonPrimitive)?.longOrNull == null) {
             return@perform ExecutionReceipt(false, detail = "请选择一个可写日历后重试")
         }
-        val draft = CalendarEventDraft.from(action.payload, calendarPlanMarker(action.planId))
+        val draft = CalendarEventDraft.from(action.payload, calendarPlanMarker(action.planId, action.accountKey))
         if (!store.isWritable(draft.calendarId)) {
             ExecutionReceipt(false, detail = "所选日历已不可写，请重新选择")
         } else {
-            writer.write(draft, action.calendarRecovery, action.calendarAbsenceConfirmed)
+            val legacyMarker = calendarPlanMarker(action.planId).takeIf { action.legacyCalendarMarker }
+            writer.write(draft, action.calendarRecovery, action.calendarAbsenceConfirmed, legacyMarker)
         }
     }
 
@@ -67,7 +68,8 @@ class CalendarWriterExecutor @Inject constructor(@ApplicationContext private val
     override suspend fun undoWithReceipt(action: Action): ExecutionReceipt = perform {
         require(action.type == type && action.planId.isNotBlank())
         val snapshot = requireNotNull((action.payload["undoData"] as? JsonPrimitive)?.contentOrNull)
-        writer.undo(snapshot, calendarPlanMarker(action.planId))
+        val key = if (action.legacyCalendarMarker) "" else action.accountKey
+        writer.undo(snapshot, calendarPlanMarker(action.planId, key))
     }
 
     private suspend fun perform(block: () -> ExecutionReceipt): ExecutionReceipt = withContext(Dispatchers.IO) {
@@ -165,8 +167,9 @@ internal class CalendarEventWriter(private val store: CalendarEventStore) {
         draft: CalendarEventDraft,
         recovering: Boolean = false,
         absenceConfirmed: Boolean = false,
+        legacyMarker: String? = null,
     ): ExecutionReceipt {
-        val existing = store.withMarker(draft.marker)
+        val existing = store.withMarker(draft.marker) + legacyMarker?.let(store::withMarker).orEmpty()
         if (existing.isEmpty() && recovering && !absenceConfirmed) return ExecutionReceipt(
             false, detail = "上次写入结果待核对。请在系统日历确认没有原事件，再选择重新写入", needsReview = true,
         )
@@ -185,14 +188,19 @@ internal class CalendarEventWriter(private val store: CalendarEventStore) {
             existing.size == 1 -> existing.single()
             else -> null
         }
-        if (snapshot == null || !snapshot.matches(draft)) {
+        val usedLegacyMarker = legacyMarker != null && snapshot?.description == legacyMarker
+        val expected = if (usedLegacyMarker) draft.copy(marker = checkNotNull(legacyMarker)) else draft
+        if (snapshot == null || !snapshot.matches(expected)) {
             return ExecutionReceipt(
                 false, detail = "同一计划的日历记录有冲突，请先核对系统日历",
                 needsReview = true,
             )
         }
         val detail = if (existing.isEmpty()) "已写入系统日历" else "日历事件已存在，已恢复关联"
-        return ExecutionReceipt(true, Json.encodeToString(CalendarEventSnapshot.serializer(), snapshot), detail)
+        return ExecutionReceipt(
+            true, Json.encodeToString(CalendarEventSnapshot.serializer(), snapshot), detail,
+            legacyCalendarMarker = usedLegacyMarker,
+        )
     }
 
     fun undo(encoded: String, expectedMarker: String?): ExecutionReceipt {
@@ -356,12 +364,14 @@ private class ProviderCalendarStore(private val resolver: ContentResolver) : Cal
     private fun Cursor.text(column: String): String? = getString(getColumnIndexOrThrow(column))
 }
 
-internal fun calendarPlanMarker(planId: String): String {
-    val bytes = MessageDigest.getInstance("SHA-256").digest(planId.toByteArray(Charsets.UTF_8))
-    return "[随变行程:${bytes.joinToString("") { "%02x".format(it) }}]"
+internal fun calendarPlanMarker(planId: String, accountKey: String = ""): String {
+    val identity = if (accountKey.isEmpty()) planId else "$accountKey:$planId"
+    val bytes = MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8))
+    val label = if (accountKey.isEmpty()) "随变行程" else "随变行程v2"
+    return "[$label:${bytes.joinToString("") { "%02x".format(it) }}]"
 }
 
-private val CALENDAR_MARKER_PATTERN = Regex("\\[随变行程:[0-9a-f]{64}]")
+private val CALENDAR_MARKER_PATTERN = Regex("\\[随变行程(?:v2)?:[0-9a-f]{64}]")
 internal const val DEFAULT_CALENDAR_REMINDER_MINUTES = 5L
 private const val WRITABLE_SELECTION = "${Calendars.CALENDAR_ACCESS_LEVEL} >= ?"
 private const val NOT_DELETED = "${Events.DELETED} = 0"

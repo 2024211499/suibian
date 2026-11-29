@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.pm.PackageManager
 import androidx.room.withTransaction
 import com.suibian.app.background.AlarmScheduler
+import com.suibian.app.data.api.AccountSession
+import com.suibian.app.data.api.AccountSessions
 import com.suibian.app.data.db.ActionLogEntity
 import com.suibian.app.data.db.AppDatabase
 import com.suibian.app.data.db.PlanEntity
@@ -40,6 +42,7 @@ class PlanDeployment @Inject constructor(
     reminder: DepartReminderExecutor,
     private val json: Json,
     private val planOperations: PlanOperationLock,
+    private val sessions: AccountSessions,
 ) {
     private val plans = database.planDao()
     private val log = database.actionLogDao()
@@ -47,7 +50,9 @@ class PlanDeployment @Inject constructor(
         executors = listOf(calendar, reminder).associateBy { it.type },
         autonomyProvider = { "L0" },
         permissionChecker = { type -> type != ActionType.CALENDAR_WRITE || canAccessCalendar() },
-        executedChecker = { batchId, type -> log.latestByAction(batchId, type.name)?.decision == "done" },
+        executedChecker = { action ->
+            log.latestByAction(action.accountKey, action.batchId, action.type.name)?.decision == "done"
+        },
         logSink = { action, decision -> update(action, decision) },
         finishSink = { action, receipt ->
             database.withTransaction {
@@ -57,8 +62,8 @@ class PlanDeployment @Inject constructor(
                     else -> "failed"
                 }, receipt)
                 if (receipt.ok && action.type == ActionType.CALENDAR_WRITE) supersedeCalendarHistory(action)
-                val rows = latestActions(action.batchId)
-                recordedSpec(rows)?.let { finalizeIfComplete(it, rows) }
+                val rows = latestActions(action.accountKey, action.batchId)
+                recordedSpec(rows)?.let { finalizeIfComplete(action.accountKey, it, rows) }
             }
         },
     )
@@ -68,83 +73,92 @@ class PlanDeployment @Inject constructor(
 
     suspend fun writableCalendars() = calendar.writableCalendars()
 
-    suspend fun hasLegacyReminder(planId: String): Boolean =
-        database.alarmDao().legacyForPlan(planId).any { it.kind == AlarmScheduler.KIND_DEPART }
+    internal suspend fun hasLegacyReminder(account: AccountSession, planId: String): Boolean =
+        hasLegacyReminder(checkNotNull(account.accountKey), planId)
 
-    suspend fun actions(planId: String, version: Int): List<ActionLogEntity> = planOperations.forPlan(planId).withLock {
-        database.withTransaction {
-            val batchId = "deployment:$version:$planId"
-            val existingReminder = log.latestByAction(batchId, ActionType.ALARM_SET.name)
-            if (existingReminder?.decision == "done" && hasLegacyReminder(planId)) {
-                log.insert(existingReminder.copy(
-                    decision = "failed",
-                    evidenceJson = buildJsonObject { put("detail", "旧提醒的版本无法校验，请重新设置") }.toString(),
-                ))
+    private suspend fun hasLegacyReminder(key: String, planId: String): Boolean =
+        database.alarmDao().legacyForPlan(key, planId).any { it.kind == AlarmScheduler.KIND_DEPART }
+
+    internal suspend fun actions(account: AccountSession, planId: String, version: Int): List<ActionLogEntity> =
+        inPlan(account, planId) { key ->
+            database.withTransaction {
+                val batchId = "deployment:$version:$planId"
+                val existingReminder = log.latestByAction(key, batchId, ActionType.ALARM_SET.name)
+                if (existingReminder?.decision == "done" && hasLegacyReminder(key, planId)) {
+                    log.insert(existingReminder.copy(
+                        decision = "failed",
+                        evidenceJson = buildJsonObject { put("detail", "旧提醒的版本无法校验，请重新设置") }.toString(),
+                    ))
+                }
+                val rows = latestActions(key, batchId)
+                recordedSpec(rows)?.let { finalizeIfComplete(key, it, rows) }
+                rows
             }
-            val rows = latestActions(batchId)
-            recordedSpec(rows)?.let { finalizeIfComplete(it, rows) }
-            rows
         }
-    }
 
-    fun observeHistory(planId: String) = log.observeForPlan(planId)
+    internal fun observeHistory(account: AccountSession, planId: String) =
+        log.observeForPlan(checkNotNull(account.accountKey), planId)
 
-    private suspend fun latestActions(batchId: String): List<ActionLogEntity> = log.byBatch(batchId)
+    private suspend fun latestActions(key: String, batchId: String): List<ActionLogEntity> = log.byBatch(key, batchId)
         .groupBy { it.actionType }.values.map { rows -> rows.maxBy { it.id } }
 
     fun recordedSpec(rows: List<ActionLogEntity>): DeploymentSpec? = rows.firstOrNull()?.let { row ->
         runCatching { json.decodeFromString<DeploymentSpec>(row.payloadSummary) }.getOrNull()
     }
 
-    suspend fun confirm(spec: DeploymentSpec, only: ActionType? = null, calendarAbsenceConfirmed: Boolean = false): List<ActionLogEntity> =
-        withContext(Dispatchers.IO) {
-            planOperations.forPlan(spec.planId).withLock {
-                val previous = recordedSpec(latestActions(spec.batchId))
-                val (current, selected) = database.withTransaction { prepare(spec, only) }
-                val shouldCancel = spec.reminderMode == DepartureReminderMode.NONE ||
-                    (previous?.reminderMode == DepartureReminderMode.FULL_SCREEN && spec.reminderMode != previous.reminderMode)
-                if (only != ActionType.CALENDAR_WRITE && shouldCancel) {
-                    val result = gateway.undoWithReceipt(spec.toAction(ActionType.ALARM_SET, "L2"))
-                    check(result.ok) { "暂时无法取消旧出门提醒，请重试" }
+    internal suspend fun confirm(
+        account: AccountSession, spec: DeploymentSpec, only: ActionType? = null, calendarAbsenceConfirmed: Boolean = false,
+    ): List<ActionLogEntity> = inPlan(account, spec.planId) { key ->
+        val previous = recordedSpec(latestActions(key, spec.batchId))
+        val (current, selected) = database.withTransaction { prepare(key, spec, only) }
+        val shouldCancel = spec.reminderMode == DepartureReminderMode.NONE ||
+            (previous?.reminderMode == DepartureReminderMode.FULL_SCREEN && spec.reminderMode != previous.reminderMode)
+        if (only != ActionType.CALENDAR_WRITE && shouldCancel) {
+            val result = gateway.undoWithReceipt(spec.toAction(ActionType.ALARM_SET, "L2").copy(session = account))
+            check(result.ok) { "暂时无法取消旧出门提醒，请重试" }
+        }
+        val graph = json.parseToJsonElement(current.json).jsonObject
+        val autonomy = (graph["autonomy"] as? JsonPrimitive)?.content ?: "L2"
+        for (type in selected) {
+            currentPlan(key, spec)
+            if (log.latestByAction(key, spec.batchId, type.name)?.decision == "done") continue
+            val calendarHistory = if (type == ActionType.CALENDAR_WRITE) {
+                log.historyForPlan(key, spec.planId).filter { it.actionType == type.name }
+            } else emptyList()
+            val recoveringCalendar = calendarHistory.any { it.decision in unresolvedCalendarWrites }
+            val action = spec.toAction(type, autonomy).copy(
+                session = account,
+                calendarRecovery = recoveringCalendar,
+                calendarAbsenceConfirmed = recoveringCalendar && calendarAbsenceConfirmed,
+                legacyCalendarMarker = calendarHistory.any {
+                    it.legacyCalendarMarker && it.decision in (unresolvedCalendarWrites + "done")
+                },
+            )
+            val result = gateway.submit(action, confirmed = true)
+            if (result is SubmitResult.Rejected && result.reason != "rejected_already_executed") {
+                val detail = when (result.reason) {
+                    "rejected_permission" -> "未获得日历读写权限，计划已保留，可授权后重试"
+                    "autonomy_L0_notify_only", "autonomy_L1_manual" -> "当前计划的自主等级要求手动执行"
+                    else -> "此动作未执行，请检查计划设置后重试"
                 }
-                val graph = json.parseToJsonElement(current.json).jsonObject
-                val autonomy = (graph["autonomy"] as? JsonPrimitive)?.content ?: "L2"
-                for (type in selected) {
-                    currentPlan(spec)
-                    if (log.latestByAction(spec.batchId, type.name)?.decision == "done") continue
-                    val recoveringCalendar = type == ActionType.CALENDAR_WRITE && log.historyForPlan(spec.planId).any {
-                        it.actionType == type.name && it.decision in unresolvedCalendarWrites
-                    }
-                    val action = spec.toAction(type, autonomy).copy(
-                        calendarRecovery = recoveringCalendar,
-                        calendarAbsenceConfirmed = recoveringCalendar && calendarAbsenceConfirmed,
-                    )
-                    val result = gateway.submit(action, confirmed = true)
-                    if (result is SubmitResult.Rejected && result.reason != "rejected_already_executed") {
-                        val detail = when (result.reason) {
-                            "rejected_permission" -> "未获得日历读写权限，计划已保留，可授权后重试"
-                            "autonomy_L0_notify_only", "autonomy_L1_manual" -> "当前计划的自主等级要求手动执行"
-                            else -> "此动作未执行，请检查计划设置后重试"
-                        }
-                        update(action, if (recoveringCalendar) "calendar_review" else "failed", ExecutionReceipt(false, detail = detail))
-                    }
-                }
-                val rows = latestActions(spec.batchId)
-                finalizeIfComplete(spec, rows)
-                rows
+                update(action, if (recoveringCalendar) "calendar_review" else "failed", ExecutionReceipt(false, detail = detail))
             }
         }
+        val rows = latestActions(key, spec.batchId)
+        finalizeIfComplete(key, spec, rows)
+        rows
+    }
 
-    private suspend fun prepare(spec: DeploymentSpec, only: ActionType?): Pair<PlanEntity, List<ActionType>> {
-        val current = currentPlan(spec)
+    private suspend fun prepare(key: String, spec: DeploymentSpec, only: ActionType?): Pair<PlanEntity, List<ActionType>> {
+        val current = currentPlan(key, spec)
         deployedStatus(current.status)
-        val oldRows = latestActions(spec.batchId).associateBy { it.actionType }
+        val oldRows = latestActions(key, spec.batchId).associateBy { it.actionType }
         check(oldRows.values.none { it.decision == "undo_pending" }) { "请先在操作记录中核对上次撤销" }
         val previous = recordedSpec(oldRows.values.toList())
         val selected = deploymentSelection(only, spec.reminderMode)
         require(selected.isNotEmpty()) { "请至少选择一个部署动作" }
         if (ActionType.CALENDAR_WRITE in selected) {
-            check(log.historyForPlan(spec.planId).none {
+            check(log.historyForPlan(key, spec.planId).none {
                 it.actionType == ActionType.CALENDAR_WRITE.name && it.decision == "undo_pending"
             }) { "请先在操作记录中核对上次撤销" }
         }
@@ -169,7 +183,7 @@ class PlanDeployment @Inject constructor(
                 log.insert(ActionLogEntity(
                     ts = System.currentTimeMillis(), planId = spec.planId, batchId = spec.batchId,
                     actionType = type.name, tier = type.tier.name, payloadSummary = payload,
-                    decision = "pending", evidenceJson = "{}", undoData = "",
+                    decision = "pending", evidenceJson = "{}", undoData = "", accountKey = key,
                 ))
             } else if (skippedReminder && old.decision in setOf("failed", "confirmed")) {
                 log.insert(old.copy(
@@ -183,13 +197,13 @@ class PlanDeployment @Inject constructor(
         return current to selected
     }
 
-    private suspend fun currentPlan(spec: DeploymentSpec): PlanEntity =
-        plans.currentByPlanId(spec.planId)?.takeIf { it.version == spec.version }
+    private suspend fun currentPlan(key: String, spec: DeploymentSpec): PlanEntity =
+        plans.currentByPlanId(key, spec.planId)?.takeIf { it.version == spec.version }
             ?: throw IllegalStateException("已保存计划的版本有变化，请重新打开当前版本")
 
-    private suspend fun finalizeIfComplete(spec: DeploymentSpec, rows: List<ActionLogEntity>) {
+    private suspend fun finalizeIfComplete(key: String, spec: DeploymentSpec, rows: List<ActionLogEntity>) {
         if (!deploymentCanFinalize(rows, spec.reminderMode)) return
-        val current = plans.currentByPlanId(spec.planId) ?: return
+        val current = plans.currentByPlanId(key, spec.planId) ?: return
         if (current.version != spec.version || current.status !in setOf("DRAFT", "CANDIDATES")) return
         val status = deployedStatus(current.status).name
         val deployedGraph = buildJsonObject {
@@ -199,29 +213,29 @@ class PlanDeployment @Inject constructor(
             put("status", status)
         }
         check(plans.updateDeploymentStatus(
-            current.planId, current.version, current.status, status, deployedGraph.toString(), System.currentTimeMillis(),
+            key, current.planId, current.version, current.status, status, deployedGraph.toString(), System.currentTimeMillis(),
         ) == 1) { "计划已更新，请重新打开后核对已执行的动作" }
     }
 
     private suspend fun supersedeCalendarHistory(action: Action) {
-        val current = checkNotNull(log.latestByAction(action.batchId, action.type.name))
-        log.historyForPlan(action.planId).filter {
+        val current = checkNotNull(log.latestByAction(action.accountKey, action.batchId, action.type.name))
+        log.historyForPlan(action.accountKey, action.planId).filter {
             it.id < current.id && it.actionType == action.type.name && it.decision in (unresolvedCalendarWrites + "done")
         }.forEach { log.insert(it.copy(decision = "superseded")) }
     }
 
-    suspend fun undoCalendar(planId: String, currentVersion: Int, recordId: Long): ExecutionReceipt = withContext(Dispatchers.IO) {
-        planOperations.forPlan(planId).withLock {
-            val record = log.byId(recordId)
+    internal suspend fun undoCalendar(account: AccountSession, planId: String, currentVersion: Int, recordId: Long): ExecutionReceipt =
+        inPlan(account, planId) { key ->
+            val record = log.byId(key, recordId)
             if (record == null || record.planId != planId || record.actionType != ActionType.CALENDAR_WRITE.name) {
-                return@withLock ExecutionReceipt(false, detail = "找不到该计划的日历操作")
+                return@inPlan ExecutionReceipt(false, detail = "找不到该计划的日历操作")
             }
-            if (record.decision == "undone") return@withLock ExecutionReceipt(true, detail = "该日历事件已撤销")
+            if (record.decision == "undone") return@inPlan ExecutionReceipt(true, detail = "该日历事件已撤销")
             val spec = recordedSpec(listOf(record))
-            val current = plans.currentByPlanId(planId)
-            val target = calendarUndoCandidate(log.historyForPlan(planId))
+            val current = plans.currentByPlanId(key, planId)
+            val target = calendarUndoCandidate(log.historyForPlan(key, planId))
             if (spec == null || current?.version != currentVersion || spec.version > currentVersion || target?.id != recordId) {
-                return@withLock ExecutionReceipt(false, detail = "这是旧记录或缺少可核对的日历事件")
+                return@inPlan ExecutionReceipt(false, detail = "这是旧记录或缺少可核对的日历事件")
             }
             log.insert(record.copy(ts = System.currentTimeMillis(), decision = "undo_pending", evidenceJson = "{}"))
             val result = gateway.undoWithReceipt(Action(
@@ -229,6 +243,8 @@ class PlanDeployment @Inject constructor(
                 payload = buildJsonObject { put("undoData", record.undoData) },
                 batchId = record.batchId,
                 planId = planId,
+                session = account,
+                legacyCalendarMarker = record.legacyCalendarMarker,
             ))
             log.insert(record.copy(
                 ts = System.currentTimeMillis(),
@@ -237,22 +253,27 @@ class PlanDeployment @Inject constructor(
             ))
             result
         }
-    }
 
-    suspend fun undoDeparture(planId: String, version: Int, recordId: Long): ExecutionReceipt = withContext(Dispatchers.IO) {
-        planOperations.forPlan(planId).withLock {
-            check(plans.currentByPlanId(planId)?.version == version) { "计划版本已变化" }
+    internal suspend fun undoDeparture(account: AccountSession, planId: String, version: Int, recordId: Long): ExecutionReceipt =
+        inPlan(account, planId) { key ->
+            check(plans.currentByPlanId(key, planId)?.version == version) { "计划版本已变化" }
             val batchId = "deployment:$version:$planId"
-            val row = log.latestByAction(batchId, ActionType.ALARM_SET.name)
+            val row = log.latestByAction(key, batchId, ActionType.ALARM_SET.name)
             if (row?.id != recordId || row.decision !in setOf("done", "failed", "confirmed")) {
-                return@withLock ExecutionReceipt(false, detail = "出门提醒已变化，请重新核对")
+                return@inPlan ExecutionReceipt(false, detail = "出门提醒已变化，请重新核对")
             }
-            val action = Action(ActionType.ALARM_SET, buildJsonObject { put("version", version) }, batchId, planId)
+            val action = Action(ActionType.ALARM_SET, buildJsonObject { put("version", version) }, batchId, planId, session = account)
             val result = gateway.undoWithReceipt(action)
             if (result.ok) update(action, "undone", result)
             result
         }
-    }
+
+    private suspend fun <T : Any> inPlan(account: AccountSession, planId: String, action: suspend (String) -> T): T =
+        withContext(Dispatchers.IO) {
+            checkNotNull(sessions.withAccount(account) { key ->
+                planOperations.forPlan(key, planId).withLock { action(key) }
+            }) { "账号已切换，请重新打开计划" }
+        }
 
     private fun deployedStatus(status: String): PlanStatus = when (status) {
         "DRAFT" -> PlanStateMachine.reduce(PlanStatus.DRAFT, PlanEvent.Confirm).first
@@ -262,12 +283,15 @@ class PlanDeployment @Inject constructor(
     }
 
     private suspend fun update(action: Action, decision: String, receipt: ExecutionReceipt? = null) {
-        val row = checkNotNull(log.latestByAction(action.batchId, action.type.name))
+        val row = checkNotNull(log.latestByAction(action.accountKey, action.batchId, action.type.name))
         log.insert(row.copy(
             ts = System.currentTimeMillis(),
             decision = decision,
             undoData = receipt?.undoData.orEmpty(),
             evidenceJson = buildJsonObject { put("detail", receipt?.detail.orEmpty()) }.toString(),
+            legacyCalendarMarker = if (action.type == ActionType.CALENDAR_WRITE && receipt?.ok == true) {
+                receipt.legacyCalendarMarker
+            } else row.legacyCalendarMarker,
         ))
     }
 

@@ -52,7 +52,7 @@ class DeploymentRecoveryTest {
         val started = CompletableDeferred<Unit>()
         val order = mutableListOf<String>()
         launch {
-            operations.forPlan("p1").withLock {
+            operations.forPlan("account-a", "p1").withLock {
                 order += "action"
                 started.complete(Unit)
                 allowVersionSwitch.await()
@@ -60,7 +60,7 @@ class DeploymentRecoveryTest {
             }
         }
         started.await()
-        val switch = launch { operations.forPlan("p1").withLock { order += "new-version" } }
+        val switch = launch { operations.forPlan("account-a", "p1").withLock { order += "new-version" } }
         yield()
         assertEquals(listOf("action"), order)
         allowVersionSwitch.complete(Unit)

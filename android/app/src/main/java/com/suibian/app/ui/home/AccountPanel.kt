@@ -22,17 +22,17 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.suibian.app.data.api.AccountApi
 import com.suibian.app.data.api.AccountCredentials
+import com.suibian.app.data.api.AccountSession
 import com.suibian.app.data.api.AccountSessions
 import com.suibian.app.data.api.rateLimitMessage
 import com.suibian.app.ui.permissions.PermissionCenter
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import retrofit2.HttpException
 
 @HiltViewModel
@@ -44,9 +44,14 @@ class AccountViewModel @Inject constructor(
     internal val credentialsAllowed = sessions.credentialsAllowed
     private val _state = MutableStateFlow(AccountPanelState())
     internal val state = _state.asStateFlow()
+    private var identityRequest: Job? = null
+
+    init {
+        verifyIdentity()
+    }
 
     internal fun signIn(username: String, password: String, register: Boolean) {
-        if (_state.value.busy || !credentialsAllowed) return
+        if (_state.value.busy || session.value != null || !credentialsAllowed) return
         val name = username.trim()
         if (!ACCOUNT_NAME.matches(name) || password.length !in 12..128) {
             _state.value = AccountPanelState(message = "用户名须为 3–32 位英文字母、数字或 _.-，密码须为 12–128 个字符")
@@ -57,8 +62,13 @@ class AccountViewModel @Inject constructor(
             try {
                 val credentials = AccountCredentials(name, password)
                 val response = if (register) api.register(credentials) else api.login(credentials)
-                withContext(Dispatchers.IO) { sessions.save(response.session(System.currentTimeMillis())) }
+                val received = response.session(System.currentTimeMillis(), sessions.origin)
+                if (!sessions.saveIfCurrent(null, received)) {
+                    _state.value = AccountPanelState(message = "登录状态已变化，请重试")
+                    return@launch
+                }
                 _state.value = AccountPanelState()
+                verifyIdentity()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: HttpException) {
@@ -78,23 +88,54 @@ class AccountViewModel @Inject constructor(
         }
     }
 
+    internal fun verifyIdentity() {
+        val pending = session.value?.takeIf { it.accountKey == null && sessions.isCurrent(it) } ?: return
+        if (identityRequest?.isActive == true) return
+        val verifying = AccountPanelState(verifying = true)
+        _state.value = verifying
+        identityRequest = viewModelScope.launch {
+            try {
+                val verified = pending.verifiedAs(api.me(pending), sessions.origin)
+                if (sessions.saveIfCurrent(pending, verified) && _state.value === verifying) _state.value = AccountPanelState()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: HttpException) {
+                if (e.code() == 401) {
+                    sessions.clearIfCurrent(pending)
+                    if (_state.value === verifying) _state.value = AccountPanelState(message = "会话已过期，请重新登录")
+                } else if (sessions.isCurrent(pending) && _state.value === verifying) {
+                    _state.value = AccountPanelState(message = "暂时无法核验账号，请重试")
+                }
+            } catch (_: Exception) {
+                if (sessions.isCurrent(pending) && _state.value === verifying) {
+                    _state.value = AccountPanelState(message = "暂时无法核验账号，请重试")
+                }
+            } finally {
+                if (_state.value === verifying) _state.value = AccountPanelState()
+            }
+        }
+    }
+
     internal fun signOut() {
         val oldSession = session.value ?: return
         if (_state.value.busy) return
+        identityRequest?.cancel()
         _state.value = AccountPanelState(busy = true)
         viewModelScope.launch {
+            sessions.clearIfCurrent(oldSession)
+            val completed = AccountPanelState(message = "已退出登录")
+            _state.value = completed
             val revoked = try {
-                val response = api.logout()
+                val response = api.logout(oldSession)
                 response.isSuccessful || response.code() == 401
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 false
             }
-            withContext(Dispatchers.IO) { sessions.clearIfCurrent(oldSession) }
-            _state.value = AccountPanelState(
-                message = if (revoked) "已退出登录" else "本机已退出。服务端会话撤销尚未确认",
-            )
+            if (!revoked && _state.value === completed && session.value == null) {
+                _state.value = AccountPanelState(message = "本机已退出。服务端会话撤销尚未确认")
+            }
         }
     }
 
@@ -104,7 +145,11 @@ class AccountViewModel @Inject constructor(
 }
 
 private val ACCOUNT_NAME = Regex("[A-Za-z0-9_.-]{3,32}")
-internal data class AccountPanelState(val busy: Boolean = false, val message: String? = null)
+internal data class AccountPanelState(
+    val busy: Boolean = false,
+    val verifying: Boolean = false,
+    val message: String? = null,
+)
 
 @Composable
 internal fun AccountPanel(viewModel: AccountViewModel) {
@@ -123,8 +168,13 @@ internal fun AccountPanel(viewModel: AccountViewModel) {
             }, enabled = !state.busy) { Text("登录或注册") }
         } else {
             TextButton(onClick = viewModel::signOut, enabled = !state.busy) { Text("退出登录") }
+            if (account.accountKey == null) {
+                if (state.verifying) Text("正在核验账号…") else {
+                    TextButton(onClick = viewModel::verifyIdentity, enabled = !state.busy) { Text("核验账号") }
+                }
+            }
         }
-        PermissionCenter(signedIn = account != null)
+        PermissionCenter(signedIn = account?.accountKey != null)
     }
     if (account != null || !open) {
         state.message?.let { Text(it) }

@@ -129,6 +129,25 @@ class CalendarEventWriterTest {
     }
 
     @Test
+    fun `two accounts with the same plan ID use separate calendar markers and undo receipts`() {
+        val aMarker = calendarPlanMarker("shared-plan", accountKey = "a")
+        val bMarker = calendarPlanMarker("shared-plan", accountKey = "b")
+        val receipt = writer.write(draft.copy(marker = aMarker))
+        assertTrue(receipt.ok)
+        assertTrue(store.withMarker(bMarker).isEmpty())
+        assertFalse(writer.undo(receipt.undoData, bMarker).ok)
+        assertEquals(0, store.deletions)
+        assertTrue(writer.undo(receipt.undoData, aMarker).ok)
+    }
+
+    @Test
+    fun `a migrated receipt can be undone by its claimant with the original marker`() {
+        val receipt = writer.write(draft)
+        assertFalse(writer.undo(receipt.undoData, calendarPlanMarker("calendar-test-plan", accountKey = "b")).ok)
+        assertTrue(writer.undo(receipt.undoData, marker).ok)
+    }
+
+    @Test
     fun `an insert that throws after writing can still be recovered`() {
         store.failAfterInsert = true
         val interrupted = writer.write(draft)

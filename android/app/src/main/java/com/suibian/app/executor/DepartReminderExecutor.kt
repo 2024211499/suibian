@@ -23,16 +23,22 @@ class DepartReminderExecutor @Inject constructor(
 
     override suspend fun undoWithReceipt(action: Action): ExecutionReceipt {
         val version = (action.payload["version"] as? JsonPrimitive)?.intOrNull
-        if (version == null || action.planId.isBlank()) return ExecutionReceipt(false, detail = "找不到提醒的计划版本")
-        scheduler.cancelDeparture(action.planId, version)
-        ringing.cancel(action.planId, version)
+        val account = action.session
+        if (version == null || action.planId.isBlank() || account?.accountKey == null) {
+            return ExecutionReceipt(false, detail = "找不到提醒的计划版本")
+        }
+        scheduler.cancelDeparture(account, action.planId, version)
+        ringing.cancel(account, action.planId, version)
         return ExecutionReceipt(true, detail = "已撤销出门提醒及贪睡")
     }
 
     override suspend fun runWithReceipt(action: Action): ExecutionReceipt {
         val triggerAt = (action.payload["reminderAt"] as? JsonPrimitive)?.longOrNull
         val version = (action.payload["version"] as? JsonPrimitive)?.intOrNull
-        if (triggerAt == null || version == null) return ExecutionReceipt(false, detail = "提醒时间或版本缺失")
+        val account = action.session
+        if (triggerAt == null || version == null || account?.accountKey == null) {
+            return ExecutionReceipt(false, detail = "提醒时间、版本或账号缺失")
+        }
         val mode = (action.payload["reminderMode"] as? JsonPrimitive)?.content
         if (mode == DepartureReminderMode.NONE.name) return ExecutionReceipt(false, detail = "此次不设置出门提醒")
         val ringEnabled = mode == DepartureReminderMode.FULL_SCREEN.name
@@ -41,7 +47,7 @@ class DepartReminderExecutor @Inject constructor(
             return ExecutionReceipt(false, detail = "通知未开启。请在 App 内查看出门时间，开启后可重试提醒")
         }
         val schedule = try {
-            scheduler.schedulePlanDepart(triggerAt, action.planId, version, ringEnabled)
+            scheduler.schedulePlanDepart(account, triggerAt, action.planId, version, ringEnabled)
         } catch (_: SecurityException) {
             return ExecutionReceipt(false, detail = "系统拒绝设置提醒，请检查闹钟权限后重试")
         } catch (_: IllegalStateException) {

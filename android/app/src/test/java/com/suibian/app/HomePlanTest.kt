@@ -27,7 +27,7 @@ class HomePlanTest {
         drafts.forEach { input ->
             val original = objectFrom(input)
             val draft = HomePlan.from(original, json)
-            val saved = draft.toEntity(updatedAt = 10)
+            val saved = draft.toEntity(updatedAt = 10, accountKey = "test-account")
             assertEquals("未命名计划", draft.summary.displayTitle)
             assertNull(draft.summary.date)
             assertEquals(1, saved.version)
@@ -47,7 +47,7 @@ class HomePlanTest {
             }""",
         )
         val plan = HomePlan.from(graph, json)
-        val saved = plan.toEntity(updatedAt = 10)
+        val saved = plan.toEntity(updatedAt = 10, accountKey = "test-account")
         assertEquals("p_demo01", saved.planId)
         assertEquals(3, saved.version)
         assertEquals("08:00", plan.summary.nodes.last().window?.latest)
@@ -213,7 +213,7 @@ class HomePlanTest {
         val candidate = requireNotNull(state.rainCandidate(old, result, "keep_route", json))
         assertEquals(2, candidate.summary.version)
         assertEquals("DRAFT", candidate.summary.status)
-        assertEquals("DRAFT", candidate.toEntity(0).status)
+        assertEquals("DRAFT", candidate.toEntity(0, accountKey = "test-account").status)
         assertEquals(objectFrom("""{"preserved":true}"""), candidate.graph["future"])
         assertNull(state.rainCandidate(old, result.copy(), "keep_route", json))
         assertNull(state.withPlan(candidate, isSaved = true).rainCandidate(old, result, "keep_route", json))

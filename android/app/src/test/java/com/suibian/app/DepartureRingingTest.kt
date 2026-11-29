@@ -4,14 +4,17 @@ import com.suibian.app.background.DepartureRing
 import com.suibian.app.background.canSnoozeDeparture
 import com.suibian.app.background.departureDispatchMode
 import com.suibian.app.background.snoozedDepartureAt
+import com.suibian.app.data.api.AccountSession
 import com.suibian.app.deployment.DepartureReminderMode
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DepartureRingingTest {
-    private val ring = DepartureRing("plan", 3, 1000)
+    private val session = AccountSession("fixture", "demo", 10_000, "a", "https://api.example.test/".toHttpUrl())
+    private val ring = DepartureRing("plan", 3, 1000, session)
 
     @Test
     fun `snooze keeps its own active version and never replaces a scheduled alarm`() {

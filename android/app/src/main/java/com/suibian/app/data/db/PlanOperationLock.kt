@@ -9,5 +9,6 @@ import javax.inject.Singleton
 class PlanOperationLock @Inject constructor() {
     private val locks = Array(32) { Mutex() }
 
-    internal fun forPlan(planId: String): Mutex = locks[Math.floorMod(planId.hashCode(), locks.size)]
+    internal fun forPlan(accountKey: String, planId: String): Mutex =
+        locks[Math.floorMod(31 * accountKey.hashCode() + planId.hashCode(), locks.size)]
 }

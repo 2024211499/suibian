@@ -10,6 +10,7 @@ import android.util.Log
 import com.suibian.app.data.db.AlarmDao
 import com.suibian.app.data.db.AlarmEntity
 import com.suibian.app.MainActivity
+import com.suibian.app.data.api.AccountSession
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -37,14 +38,16 @@ class AlarmScheduler @Inject constructor(
             .setData(Uri.fromParts("suibian-alarm", planId, null))
             .putExtra(EXTRA_PLAN_ID, planId)
 
-    private fun pendingIntent(action: String, alarm: AlarmEntity, flags: Int = 0): PendingIntent? =
+    private fun pendingIntent(action: String, alarm: AlarmEntity, sessionId: String, flags: Int = 0): PendingIntent? =
         PendingIntent.getBroadcast(
             context,
             0,
             intent(action, alarm.planId).putExtra(EXTRA_TRIGGER_AT, alarm.triggerAt).apply {
-                data = Uri.fromParts("suibian-alarm", alarm.planId, alarmScheduleIdentity(alarm))
+                data = Uri.fromParts("suibian-alarm", reminderTag(alarm.accountKey, alarm.planId), "$sessionId:${alarmScheduleIdentity(alarm)}")
                 alarm.planVersion?.let { putExtra(EXTRA_PLAN_VERSION, it) }
                 putExtra(EXTRA_RING_ENABLED, alarm.ringEnabled)
+                putExtra(EXTRA_ACCOUNT_KEY, alarm.accountKey)
+                putExtra(EXTRA_SESSION_ID, sessionId)
             },
             flags or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -53,15 +56,15 @@ class AlarmScheduler @Inject constructor(
         Build.VERSION.SDK_INT < 31 || alarmManager.canScheduleExactAlarms()
 
     /** 首次调度和恢复使用同一个系统注册逻辑。 */
-    private fun arm(alarm: AlarmEntity, allowApproximate: Boolean = true): ReminderSchedule {
+    private fun arm(alarm: AlarmEntity, sessionId: String, allowApproximate: Boolean = true): ReminderSchedule {
         val action = kindToAction(alarm.kind)
-        val pi = checkNotNull(pendingIntent(action, alarm))
+        val pi = checkNotNull(pendingIntent(action, alarm, sessionId))
         if (action == ACTION_DEPART) {
             if (canExact()) {
                 val show = PendingIntent.getActivity(
                     context, 0,
                     Intent(context, MainActivity::class.java)
-                        .setData(Uri.fromParts("suibian-plan", alarm.planId, null)),
+                        .setData(Uri.fromParts("suibian-plan", reminderTag(alarm.accountKey, alarm.planId), sessionId)),
                     PendingIntent.FLAG_IMMUTABLE,
                 )
                 try {
@@ -81,65 +84,75 @@ class AlarmScheduler @Inject constructor(
     }
 
     /** "该出门了"提醒。返回 false 表示无精确闹钟权限，调用方引导去设置页（10.3）。 */
-    suspend fun scheduleDepartAlarm(triggerAtMillis: Long, planId: String): Boolean =
-        schedule(AlarmEntity(planId, KIND_DEPART, triggerAtMillis)) == ReminderSchedule.EXACT
+    internal suspend fun scheduleDepartAlarm(session: AccountSession, triggerAtMillis: Long, planId: String): Boolean =
+        schedule(session, AlarmEntity(planId, KIND_DEPART, triggerAtMillis, accountKey = checkNotNull(session.accountKey))) ==
+            ReminderSchedule.EXACT
 
-    suspend fun schedulePlanDepart(
-        triggerAtMillis: Long, planId: String, version: Int, ringEnabled: Boolean = false,
-    ): ReminderSchedule = schedule(AlarmEntity(planId, KIND_DEPART, triggerAtMillis, version, ringEnabled))
+    internal suspend fun schedulePlanDepart(
+        session: AccountSession, triggerAtMillis: Long, planId: String, version: Int, ringEnabled: Boolean = false,
+    ): ReminderSchedule = schedule(session, AlarmEntity(
+        planId, KIND_DEPART, triggerAtMillis, version, ringEnabled, checkNotNull(session.accountKey),
+    ))
 
-    internal suspend fun scheduleSnooze(triggerAt: Long, planId: String, version: Int): ReminderSchedule =
-        schedule(AlarmEntity(planId, KIND_DEPART, triggerAt, version, ringEnabled = true), allowApproximate = false)
+    internal suspend fun scheduleSnooze(session: AccountSession, triggerAt: Long, planId: String, version: Int): ReminderSchedule =
+        schedule(session, AlarmEntity(
+            planId, KIND_DEPART, triggerAt, version, ringEnabled = true, accountKey = checkNotNull(session.accountKey),
+        ), allowApproximate = false)
 
     /** 监控期 tick 唤醒。无精确权限时降级为 10 分钟窗口（返回 false，界面提示"提醒可能晚几分钟"）。 */
-    suspend fun scheduleTickAlarm(triggerAtMillis: Long, planId: String): Boolean =
-        schedule(AlarmEntity(planId, KIND_TICK, triggerAtMillis)) == ReminderSchedule.EXACT
+    internal suspend fun scheduleTickAlarm(session: AccountSession, triggerAtMillis: Long, planId: String): Boolean =
+        schedule(session, AlarmEntity(planId, KIND_TICK, triggerAtMillis, accountKey = checkNotNull(session.accountKey))) ==
+            ReminderSchedule.EXACT
 
-    private suspend fun schedule(alarm: AlarmEntity, allowApproximate: Boolean = true): ReminderSchedule = scheduleLock.withLock {
+    private suspend fun schedule(
+        session: AccountSession, alarm: AlarmEntity, allowApproximate: Boolean = true,
+    ): ReminderSchedule = scheduleLock.withLock {
         if (alarm.triggerAt <= System.currentTimeMillis()) return@withLock ReminderSchedule.EXPIRED
-        val previous = alarmDao.byKind(alarm.planId, alarm.kind)
+        val previous = alarmDao.byKind(alarm.accountKey, alarm.planId, alarm.kind)
         alarmDao.upsert(alarm)
         try {
-            val result = arm(alarm, allowApproximate)
+            val result = arm(alarm, session.sessionId, allowApproximate)
             if (result == ReminderSchedule.PERMISSION_REQUIRED) {
                 restoreRow(alarm, previous)
-                if (alarm != previous) cancelScheduled(alarm)
+                if (alarm != previous) cancelScheduled(alarm, session.sessionId)
             } else {
-                if (previous != null && previous != alarm) cancelScheduled(previous)
-                cancelLegacy(alarm.planId, kindToAction(alarm.kind))
+                if (previous != null && previous != alarm) cancelScheduled(previous, session.sessionId)
             }
             result
         } catch (e: RuntimeException) {
             restoreRow(alarm, previous)
-            if (alarm != previous) cancelScheduled(alarm)
+            if (alarm != previous) cancelScheduled(alarm, session.sessionId)
             throw e
         }
     }
 
     private suspend fun restoreRow(alarm: AlarmEntity, previous: AlarmEntity?) {
-        if (previous == null) alarmDao.deleteByKind(alarm.planId, alarm.kind) else alarmDao.upsert(previous)
+        if (previous == null) alarmDao.deleteByKind(alarm.accountKey, alarm.planId, alarm.kind) else alarmDao.upsert(previous)
     }
 
-    suspend fun cancel(planId: String) = scheduleLock.withLock {
-        listOf(KIND_DEPART, KIND_TICK).mapNotNull { alarmDao.byKind(planId, it) }.forEach(::cancelScheduled)
-        alarmDao.deleteByPlanId(planId)
-        listOf(ACTION_DEPART, ACTION_TICK).forEach { action -> cancelLegacy(planId, action) }
+    internal suspend fun pauseAccount(session: AccountSession) = scheduleLock.withLock {
+        alarmDao.forAccount(checkNotNull(session.accountKey)).forEach { cancelScheduled(it, session.sessionId) }
     }
 
-    internal suspend fun cancelDeparture(planId: String, version: Int) = scheduleLock.withLock {
-        val alarm = alarmDao.byKind(planId, KIND_DEPART) ?: return@withLock
-        if (alarm.planVersion != version) return@withLock
-        alarmDao.deleteByKind(planId, KIND_DEPART)
-        cancelScheduled(alarm)
-        cancelLegacy(planId, ACTION_DEPART)
+    internal suspend fun cancelDeparture(session: AccountSession, planId: String, version: Int) = scheduleLock.withLock {
+        val key = checkNotNull(session.accountKey)
+        val alarm = alarmDao.byKind(key, planId, KIND_DEPART) ?: return@withLock
+        if (alarm.planVersion != null && alarm.planVersion != version) return@withLock
+        alarmDao.deleteByKind(key, planId, KIND_DEPART)
+        cancelScheduled(alarm, session.sessionId)
     }
 
-    private fun cancelScheduled(alarm: AlarmEntity) {
-        pendingIntent(kindToAction(alarm.kind), alarm, PendingIntent.FLAG_NO_CREATE)?.let(::cancelToken)
+    private fun cancelScheduled(alarm: AlarmEntity, sessionId: String) {
+        pendingIntent(kindToAction(alarm.kind), alarm, sessionId, PendingIntent.FLAG_NO_CREATE)?.let(::cancelToken)
     }
 
-    private fun cancelLegacy(planId: String, action: String) {
+    internal fun cancelLegacy(alarm: AlarmEntity) {
+        val action = kindToAction(alarm.kind)
+        val planId = alarm.planId
         val flags = PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        PendingIntent.getBroadcast(
+            context, 0, intent(action, planId).setData(Uri.fromParts("suibian-alarm", planId, alarmScheduleIdentity(alarm))), flags,
+        )?.let(::cancelToken)
         PendingIntent.getBroadcast(context, 0, intent(action, planId), flags)?.let(::cancelToken)
         PendingIntent.getBroadcast(
             context, action.hashCode() + planId.hashCode(),
@@ -151,32 +164,35 @@ class AlarmScheduler @Inject constructor(
         // 即使系统取消失败，Room 的时刻和版本门槛也会拒绝过期回调。
         try {
             alarmManager.cancel(token)
+            token.cancel()
         } catch (e: RuntimeException) {
             Log.w("SuibianAlarm", "Could not cancel old alarm", e)
         }
     }
 
     /** 期间如果用户已改期或取消，旧行不能重新注册。 */
-    suspend fun restore(alarm: AlarmEntity): ReminderSchedule? = scheduleLock.withLock {
-        if (alarm.triggerAt <= System.currentTimeMillis() || alarmDao.byKind(alarm.planId, alarm.kind) != alarm) {
+    internal suspend fun restore(session: AccountSession, alarm: AlarmEntity): ReminderSchedule? = scheduleLock.withLock {
+        if (alarm.triggerAt <= System.currentTimeMillis() || alarmDao.byKind(alarm.accountKey, alarm.planId, alarm.kind) != alarm) {
             return@withLock null
         }
         try {
-            arm(alarm).also { if (it != ReminderSchedule.PERMISSION_REQUIRED) cancelLegacy(alarm.planId, kindToAction(alarm.kind)) }
+            arm(alarm, session.sessionId)
         } catch (e: RuntimeException) {
             Log.w("SuibianAlarm", "Could not restore alarm", e)
             ReminderSchedule.UNAVAILABLE
         }
     }
 
-    suspend fun consume(planId: String, action: String, triggerAt: Long, planVersion: Int?, ringEnabled: Boolean): Boolean =
+    internal suspend fun consume(
+        accountKey: String, planId: String, action: String, triggerAt: Long, planVersion: Int?, ringEnabled: Boolean,
+    ): Boolean =
         scheduleLock.withLock {
             val kind = when (action) {
                 ACTION_DEPART -> KIND_DEPART
                 ACTION_TICK -> KIND_TICK
                 else -> return@withLock false
             }
-            alarmDao.consume(planId, kind, triggerAt, System.currentTimeMillis(), planVersion, ringEnabled) == 1
+            alarmDao.consume(accountKey, planId, kind, triggerAt, System.currentTimeMillis(), planVersion, ringEnabled) == 1
         }
 
     private fun kindToAction(kind: String) = when (kind) {
@@ -191,6 +207,8 @@ class AlarmScheduler @Inject constructor(
         const val EXTRA_TRIGGER_AT = "trigger_at"
         const val EXTRA_PLAN_VERSION = "plan_version"
         const val EXTRA_RING_ENABLED = "ring_enabled"
+        const val EXTRA_ACCOUNT_KEY = "account_key"
+        const val EXTRA_SESSION_ID = "session_id"
         const val KIND_DEPART = "depart"
         const val KIND_TICK = "tick"
     }
