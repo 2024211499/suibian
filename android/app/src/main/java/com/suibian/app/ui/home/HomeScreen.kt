@@ -46,11 +46,13 @@ fun HomeScreen(
     viewModel: HomeViewModel = hiltViewModel(),
     deploymentViewModel: DeploymentViewModel = hiltViewModel(),
     accountViewModel: AccountViewModel = hiltViewModel(),
+    backupViewModel: PlanBackupViewModel = hiltViewModel(),
 ) {
     val state by viewModel.state.collectAsState()
     val session by accountViewModel.session.collectAsState()
     val deployment by deploymentViewModel.editor.collectAsState()
     val history by deploymentViewModel.history.collectAsState()
+    val backups by backupViewModel.state.collectAsState()
     val account = session?.takeIf { it.accountKey != null && it.activeAt(System.currentTimeMillis()) }
     val currentDeployment = deployment?.takeIf { it.account === account }
     val currentHistory = history?.takeIf { it.account === account }
@@ -78,7 +80,11 @@ fun HomeScreen(
         }
         AccountPanel(accountViewModel)
         if (account != null && state.account === account) {
-            key(account.sessionId) { AccountPlans(account, state, viewModel, deploymentViewModel) }
+            key(account.sessionId) {
+                TextButton(onClick = { backupViewModel.open(account) }) { Text("计划云备份") }
+                AccountPlans(account, state, viewModel, deploymentViewModel)
+                backups?.takeIf { it.account === account }?.let { PlanBackupDialog(it, state.savedPlans, backupViewModel) }
+            }
         }
     }
 }
