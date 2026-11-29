@@ -78,6 +78,7 @@ object NotificationHelper {
 
     internal fun notifyDepart(
         context: Context,
+        accountKey: String,
         planId: String,
         title: String,
         text: String,
@@ -85,12 +86,13 @@ object NotificationHelper {
         showRingingSettings: Boolean = false,
     ): Boolean {
         if (!canShowDepart(context)) return false
+        val tag = reminderTag(accountKey, planId)
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val fullScreen = ring?.let {
             PendingIntent.getActivity(context, 0, ringIntent(context, RingingActivity::class.java, it), flags)
         }
         val contentIntent = fullScreen ?: PendingIntent.getActivity(
-            context, 0, Intent(context, MainActivity::class.java).setData(Uri.fromParts("suibian-plan", planId, null)), flags,
+            context, 0, Intent(context, MainActivity::class.java).setData(Uri.fromParts("suibian-plan", tag, null)), flags,
         )
         val notification = NotificationCompat.Builder(context, if (fullScreen == null) CHANNEL_DEPART else CHANNEL_DEPART_ALARM)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
@@ -111,23 +113,45 @@ object NotificationHelper {
                 }
             }.build()
         try {
-            NotificationManagerCompat.from(context).notify(planId, DEPART_NOTIFICATION_ID, notification)
+            NotificationManagerCompat.from(context).notify(tag, DEPART_NOTIFICATION_ID, notification)
         } catch (_: SecurityException) {
             return false
         }
         return true
     }
 
-    internal fun cancelDepart(context: Context, planId: String) {
-        NotificationManagerCompat.from(context).cancel(planId, DEPART_NOTIFICATION_ID)
+    internal fun cancelDepart(context: Context, accountKey: String, planId: String) {
+        NotificationManagerCompat.from(context).cancel(reminderTag(accountKey, planId), DEPART_NOTIFICATION_ID)
+    }
+
+    internal fun cancelAccountDepartures(context: Context, accountKey: String) =
+        cancelDepartures(context) { it.startsWith("$DEPART_TAG_PREFIX$accountKey:") }
+
+    internal fun cancelLegacyDepartures(context: Context) =
+        cancelDepartures(context) { !it.startsWith(DEPART_TAG_PREFIX) }
+
+    private fun cancelDepartures(context: Context, matches: (String) -> Boolean) {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        for (notification in manager.activeNotifications) {
+            val tag = notification.tag ?: continue
+            if (notification.id == DEPART_NOTIFICATION_ID && matches(tag)) manager.cancel(tag, notification.id)
+        }
     }
 
     private fun ringIntent(context: Context, target: Class<*>, ring: DepartureRing) =
         Intent(context, target)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            .setData(Uri.fromParts("suibian-ring", ring.planId, "${ring.version}:${ring.triggerAt}"))
+            .setData(Uri.fromParts(
+                "suibian-ring", reminderTag(checkNotNull(ring.session.accountKey), ring.planId),
+                "${ring.session.sessionId}:${ring.version}:${ring.triggerAt}",
+            ))
+            .putExtra(AlarmScheduler.EXTRA_ACCOUNT_KEY, ring.session.accountKey)
+            .putExtra(AlarmScheduler.EXTRA_SESSION_ID, ring.session.sessionId)
             .putExtra(AlarmScheduler.EXTRA_PLAN_ID, ring.planId)
             .putExtra(AlarmScheduler.EXTRA_PLAN_VERSION, ring.version)
             .putExtra(AlarmScheduler.EXTRA_TRIGGER_AT, ring.triggerAt)
 
 }
+
+private const val DEPART_TAG_PREFIX = "depart:"
+internal fun reminderTag(accountKey: String, planId: String): String = "$DEPART_TAG_PREFIX$accountKey:$planId"

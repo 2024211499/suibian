@@ -82,6 +82,7 @@ dependencies {
     implementation(libs.mlkit.text.chinese)
 
     testImplementation(libs.junit)
+    testImplementation(libs.sqlite.jdbc)
 }
 
 // TODO(W1): 从 schema/actions.yaml 生成 ActionType 枚举的 Gradle 任务（技术文档 12.1）。

@@ -15,6 +15,8 @@ from app.auth.routes import router as auth_router
 from app.auth.store import AuthError, AuthStore
 from app.config import Settings, get_settings
 from app.gateway.qweather import configured as weather_configured
+from app.plan_backups import PlanBackupStore
+from app.plan_backups import router as plan_backup_router
 from app.providers.routes import router as provider_router
 from app.providers.runtime import ModelRuntime
 from app.providers.store import ProviderConfigurationError, ProviderStore
@@ -54,6 +56,7 @@ def create_app() -> FastAPI:
     app = FastAPI(title="Suibian API", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.auth_store = AuthStore(settings.state_dir / "auth.sqlite3")
+    app.state.plan_backups = PlanBackupStore(settings.state_dir / "plans.sqlite3")
     if settings.auth_admin_username or settings.auth_admin_password:
         try:
             credentials = Credentials(username=settings.auth_admin_username, password=settings.auth_admin_password)
@@ -70,6 +73,7 @@ def create_app() -> FastAPI:
     )
     app.include_router(router, prefix="/v1", dependencies=[Depends(protect_business)])
     app.include_router(auth_router, prefix="/v1")
+    app.include_router(plan_backup_router, prefix="/v1")
     app.include_router(provider_router, prefix="/v1")
 
     @app.exception_handler(AuthError)

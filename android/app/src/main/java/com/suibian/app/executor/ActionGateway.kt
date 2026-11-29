@@ -1,5 +1,6 @@
 package com.suibian.app.executor
 
+import com.suibian.app.data.api.AccountSession
 import kotlinx.serialization.json.JsonObject
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -26,13 +27,18 @@ data class Action(
     val autonomy: String? = null,
     val calendarRecovery: Boolean = false,
     val calendarAbsenceConfirmed: Boolean = false,
-)
+    internal val session: AccountSession? = null,
+    internal val legacyCalendarMarker: Boolean = false,
+) {
+    internal val accountKey: String get() = checkNotNull(session?.accountKey)
+}
 
 data class ExecutionReceipt(
     val ok: Boolean,
     val undoData: String = "",
     val detail: String = "",
     val needsReview: Boolean = false,
+    internal val legacyCalendarMarker: Boolean = false,
 )
 
 sealed interface SubmitResult {
@@ -57,7 +63,7 @@ class ActionGateway(
     /** 系统权限是否已授予（日历等）；实现查 PackageManager，测试注入假实现 */
     private val permissionChecker: (ActionType) -> Boolean = { true },
     /** 同 batch+type 是否已执行过（查 action_log）；保证重复确认幂等 */
-    private val executedChecker: suspend (String, ActionType) -> Boolean = { _, _ -> false },
+    private val executedChecker: suspend (Action) -> Boolean = { false },
     /** 先写 confirmed 再回写 done/failed（12.2 第 5 步；生产实现持久化到 ActionLogDao） */
     private val logSink: suspend (Action, String) -> Unit = { _, _ -> },
     private val finishSink: suspend (Action, ExecutionReceipt) -> Unit = { action, result ->
@@ -97,7 +103,7 @@ class ActionGateway(
         }
 
         return executionLock.withLock {
-            if (executedChecker(action.batchId, type)) {
+            if (executedChecker(action)) {
                 return@withLock SubmitResult.Rejected("rejected_already_executed")
             }
             val executor = executors[type] ?: return@withLock SubmitResult.Rejected("no_executor")

@@ -18,13 +18,14 @@ import kotlinx.serialization.json.put
 
 @ConsistentCopyVisibility
 data class HomePlan private constructor(val graph: JsonObject, val summary: PlanSummary) {
-    fun toEntity(updatedAt: Long): PlanEntity = PlanEntity(
+    fun toEntity(updatedAt: Long, accountKey: String): PlanEntity = PlanEntity(
         planId = summary.id,
         version = summary.version,
         status = summary.status,
         json = graph.toString(),
         updatedAt = updatedAt,
         isCurrent = true,
+        accountKey = accountKey,
     )
 
     fun inspectionRequest(departMin: Int, weatherNow: OffsetDateTime? = null): JsonObject = buildJsonObject {

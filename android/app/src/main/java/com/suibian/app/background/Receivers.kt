@@ -5,13 +5,11 @@ import android.content.Context
 import android.content.Intent
 import android.app.AlarmManager
 import android.util.Log
-import android.widget.Toast
 import com.suibian.app.BuildConfig
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 /**
@@ -25,6 +23,8 @@ class AlarmReceiver : BroadcastReceiver() {
     @Inject lateinit var reminderDelivery: ReminderDelivery
 
     override fun onReceive(context: Context, intent: Intent) {
+        val accountKey = intent.getStringExtra(AlarmScheduler.EXTRA_ACCOUNT_KEY) ?: return
+        val sessionId = intent.getStringExtra(AlarmScheduler.EXTRA_SESSION_ID) ?: return
         val planId = intent.getStringExtra(AlarmScheduler.EXTRA_PLAN_ID) ?: return
         val action = intent.action ?: return
         val triggerAt = intent.getLongExtra(AlarmScheduler.EXTRA_TRIGGER_AT, 0)
@@ -36,12 +36,8 @@ class AlarmReceiver : BroadcastReceiver() {
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                if (!reminderDelivery.deliver(planId, action, triggerAt, planVersion, ringEnabled)) return@launch
-                if (action == AlarmScheduler.ACTION_TICK && BuildConfig.DEBUG) {
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(context, "tick 已触发", Toast.LENGTH_SHORT).show()
-                    }
-                }
+                val delivered = reminderDelivery.deliver(accountKey, sessionId, planId, action, triggerAt, planVersion, ringEnabled)
+                if (BuildConfig.DEBUG) Log.i("SuibianAlarm", "Reminder delivered=$delivered trigger=$triggerAt")
                 // TODO(W2): 调 POST /v1/tick，按返回结果决定是否提醒。
             } finally {
                 pending.finish()

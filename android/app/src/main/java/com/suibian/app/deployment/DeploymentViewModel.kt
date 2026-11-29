@@ -2,6 +2,8 @@ package com.suibian.app.deployment
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.suibian.app.data.api.AccountSession
+import com.suibian.app.data.api.AccountSessions
 import com.suibian.app.data.db.ActionLogEntity
 import com.suibian.app.executor.ActionType
 import com.suibian.app.executor.WritableCalendar
@@ -21,7 +23,10 @@ import java.time.ZoneId
 import javax.inject.Inject
 
 @HiltViewModel
-class DeploymentViewModel @Inject constructor(private val deployment: PlanDeployment) : ViewModel() {
+class DeploymentViewModel @Inject constructor(
+    private val deployment: PlanDeployment,
+    private val sessions: AccountSessions,
+) : ViewModel() {
     private val _editor = MutableStateFlow<DeploymentEditor?>(null)
     val editor = _editor.asStateFlow()
     private val _history = MutableStateFlow<DeploymentHistory?>(null)
@@ -29,11 +34,28 @@ class DeploymentViewModel @Inject constructor(private val deployment: PlanDeploy
     private var historyObserver: Job? = null
     private var editorRecordObserver: Job? = null
 
-    fun open(plan: HomePlan, trialDeparture: Int) {
+    init {
+        viewModelScope.launch {
+            sessions.session.collect { account ->
+                if (_history.value?.account !== account) {
+                    historyObserver?.cancel()
+                    _history.value = null
+                }
+                if (_editor.value?.account !== account) {
+                    editorRecordObserver?.cancel()
+                    _editor.value = null
+                }
+            }
+        }
+    }
+
+    internal fun open(account: AccountSession, plan: HomePlan, trialDeparture: Int) {
+        if (!sessions.isCurrent(account) || account.accountKey == null) return
         val summary = plan.summary
         val editor = DeploymentEditor(
             planId = summary.id,
             version = summary.version,
+            account = account,
             form = DeploymentForm(
                 title = summary.title.orEmpty(), date = summary.date.orEmpty(), zone = ZoneId.systemDefault().id,
                 start = "", end = "", reminder = LocalTime.ofSecondOfDay(trialDeparture * 60L).toString(),
@@ -45,21 +67,21 @@ class DeploymentViewModel @Inject constructor(private val deployment: PlanDeploy
         _editor.value = editor
         viewModelScope.launch {
             try {
-                val rows = deployment.actions(editor.planId, editor.version)
+                val rows = deployment.actions(account, editor.planId, editor.version)
                 val form = deployment.recordedSpec(rows)?.toForm() ?: editor.form
                 val allowed = deployment.canAccessCalendar()
                 val calendars = if (allowed) deployment.writableCalendars() else emptyList()
+                val legacy = deployment.hasLegacyReminder(account, editor.planId)
+                if (!sessions.isCurrent(account)) return@launch
                 _editor.value = editor.copy(
                     form = form, records = rows, calendars = calendars, calendarPermission = allowed,
-                    busy = false, message = if (deployment.hasLegacyReminder(editor.planId)) {
-                        "旧提醒的版本无法校验，请重新设置"
-                    } else null,
+                    busy = false, message = "旧提醒的版本无法校验，请重新设置".takeIf { legacy },
                 )
-                observeEditorRecords(editor.planId, editor.version)
+                observeEditorRecords(account, editor.planId, editor.version)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                _editor.value = editor.copy(busy = false, message = "暂时无法读取部署记录或日历")
+                updateEditor(account) { it.copy(busy = false, message = "暂时无法读取部署记录或日历") }
             }
         }
     }
@@ -72,16 +94,16 @@ class DeploymentViewModel @Inject constructor(private val deployment: PlanDeploy
         }
     }
 
-    private fun observeEditorRecords(planId: String, version: Int) {
+    private fun observeEditorRecords(account: AccountSession, planId: String, version: Int) {
         editorRecordObserver?.cancel()
         editorRecordObserver = viewModelScope.launch {
-            deployment.observeHistory(planId).catch {
-                _editor.update { it?.copy(message = "暂时无法刷新动作结果，请重开部署页") }
+            deployment.observeHistory(account, planId).catch {
+                updateEditor(account) { it.copy(message = "暂时无法刷新动作结果，请重开部署页") }
             }.collect { rows ->
                 val current = rows.filter { it.batchId == "deployment:$version:$planId" }
                     .groupBy { it.actionType }.values.map { history -> history.maxBy { it.id } }
-                _editor.update { state ->
-                    if (state?.planId == planId && state.version == version) state.copy(records = current) else state
+                updateEditor(account) { state ->
+                    if (state.planId == planId && state.version == version) state.copy(records = current) else state
                 }
             }
         }
@@ -89,21 +111,22 @@ class DeploymentViewModel @Inject constructor(private val deployment: PlanDeploy
 
     fun openEditorHistory() {
         val editor = _editor.value?.takeUnless { it.busy } ?: return
-        openHistory(editor.planId, editor.version)
+        openHistory(editor.account, editor.planId, editor.version)
     }
 
-    fun openHistory(planId: String, version: Int) {
+    internal fun openHistory(account: AccountSession, planId: String, version: Int) {
+        if (!sessions.isCurrent(account) || account.accountKey == null) return
         historyObserver?.cancel()
-        _history.value = DeploymentHistory(planId, version)
+        _history.value = DeploymentHistory(planId, version, account)
         historyObserver = viewModelScope.launch {
             try {
-                deployment.observeHistory(planId).collect { rows ->
-                    _history.update { it?.copy(rows = rows) }
+                deployment.observeHistory(account, planId).collect { rows ->
+                    updateHistory(account) { it.copy(rows = rows) }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                _history.update { it?.copy(message = "暂时无法读取操作记录") }
+                updateHistory(account) { it.copy(message = "暂时无法读取操作记录") }
             }
         }
     }
@@ -117,12 +140,12 @@ class DeploymentViewModel @Inject constructor(private val deployment: PlanDeploy
         _editor.value = editor.copy(busy = true)
         viewModelScope.launch {
             try {
-                val rows = deployment.actions(editor.planId, editor.version)
-                _editor.value = editor.copy(busy = false, records = rows)
+                val rows = deployment.actions(editor.account, editor.planId, editor.version)
+                updateEditor(editor.account) { it.copy(busy = false, records = rows) }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                _editor.value = editor.copy(busy = false, message = "暂时无法刷新操作结果")
+                updateEditor(editor.account) { it.copy(busy = false, message = "暂时无法刷新操作结果") }
             }
         }
     }
@@ -133,19 +156,20 @@ class DeploymentViewModel @Inject constructor(private val deployment: PlanDeploy
 
     private fun undoAction(recordId: Long, action: ActionType) {
         val history = _history.value?.takeUnless { it.busy } ?: return
+        if (!sessions.isCurrent(history.account)) return
         _history.value = history.copy(busy = true, message = null)
         viewModelScope.launch {
             val detail = try {
                 when (action) {
-                    ActionType.ALARM_SET -> deployment.undoDeparture(history.planId, history.version, recordId)
-                    else -> deployment.undoCalendar(history.planId, history.version, recordId)
+                    ActionType.ALARM_SET -> deployment.undoDeparture(history.account, history.planId, history.version, recordId)
+                    else -> deployment.undoCalendar(history.account, history.planId, history.version, recordId)
                 }.detail
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 "撤销结果待核对，可打开记录后重试"
             }
-            _history.update { it?.copy(busy = false, message = detail) }
+            updateHistory(history.account) { it.copy(busy = false, message = detail) }
         }
     }
 
@@ -155,24 +179,24 @@ class DeploymentViewModel @Inject constructor(private val deployment: PlanDeploy
 
     fun refreshCalendars() {
         val current = _editor.value ?: return
-        if (current.busy) return
+        if (current.busy || !sessions.isCurrent(current.account)) return
         _editor.value = current.copy(busy = true, message = null)
         viewModelScope.launch {
             try {
                 val allowed = deployment.canAccessCalendar()
                 val calendars = if (allowed) deployment.writableCalendars() else emptyList()
-                _editor.value = current.copy(busy = false, calendarPermission = allowed, calendars = calendars)
+                updateEditor(current.account) { it.copy(busy = false, calendarPermission = allowed, calendars = calendars) }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                _editor.value = current.copy(busy = false, message = "无法读取可写日历，可检查授权后重试")
+                updateEditor(current.account) { it.copy(busy = false, message = "无法读取可写日历，可检查授权后重试") }
             }
         }
     }
 
     fun preparePreview(only: ActionType? = null, calendarAbsenceConfirmed: Boolean = false) {
         val current = _editor.value ?: return
-        if (current.busy) return
+        if (current.busy || !sessions.isCurrent(current.account)) return
         val form = current.form
         val now = System.currentTimeMillis()
         val previous = deployment.recordedSpec(current.records)
@@ -215,29 +239,38 @@ class DeploymentViewModel @Inject constructor(private val deployment: PlanDeploy
         val current = _editor.value ?: return
         val preview = current.preview ?: return
         val spec = preview.confirmedSpec ?: return
-        if (current.busy) return
+        if (current.busy || !sessions.isCurrent(current.account)) return
         _editor.value = current.copy(busy = true, preview = null, message = null)
         viewModelScope.launch {
             try {
-                val rows = deployment.confirm(spec, preview.only, preview.calendarAbsenceConfirmed)
-                _editor.value = current.copy(busy = false, preview = null, records = rows, message = null)
+                val rows = deployment.confirm(current.account, spec, preview.only, preview.calendarAbsenceConfirmed)
+                updateEditor(current.account) { it.copy(busy = false, preview = null, records = rows, message = null) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val rows = runCatching { deployment.actions(current.planId, current.version) }.getOrDefault(current.records)
+                val rows = runCatching { deployment.actions(current.account, current.planId, current.version) }
+                    .getOrDefault(current.records)
                 val message = if (e is IllegalArgumentException || e is IllegalStateException) e.message else null
-                _editor.value = current.copy(
-                    busy = false, preview = null, records = rows,
-                    message = message ?: "部署中断，请核对操作记录后重试",
-                )
+                updateEditor(current.account) {
+                    it.copy(busy = false, preview = null, records = rows, message = message ?: "部署中断，请核对操作记录后重试")
+                }
             }
         }
+    }
+
+    private fun updateEditor(account: AccountSession, update: (DeploymentEditor) -> DeploymentEditor) {
+        _editor.update { if (it?.account === account && sessions.isCurrent(account)) update(it) else it }
+    }
+
+    private fun updateHistory(account: AccountSession, update: (DeploymentHistory) -> DeploymentHistory) {
+        _history.update { if (it?.account === account && sessions.isCurrent(account)) update(it) else it }
     }
 }
 
 data class DeploymentEditor(
     val planId: String,
     val version: Int,
+    internal val account: AccountSession,
     val form: DeploymentForm,
     val calendars: List<WritableCalendar> = emptyList(),
     val calendarPermission: Boolean = false,
@@ -267,6 +300,7 @@ data class DeploymentPreview(
 data class DeploymentHistory(
     val planId: String,
     val version: Int,
+    internal val account: AccountSession,
     val rows: List<ActionLogEntity> = emptyList(),
     val busy: Boolean = false,
     val message: String? = null,

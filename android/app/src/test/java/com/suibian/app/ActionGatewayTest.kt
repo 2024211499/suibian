@@ -26,7 +26,7 @@ class ActionGatewayTest {
     private fun gateway(
         autonomy: String,
         permissionChecker: (ActionType) -> Boolean = { true },
-        executedChecker: suspend (String, ActionType) -> Boolean = { _, _ -> false },
+        executedChecker: suspend (Action) -> Boolean = { false },
         logSink: suspend (Action, String) -> Unit = { _, _ -> },
     ): Pair<ActionGateway, Map<ActionType, RecordingExecutor>> {
         val executors = ActionType.entries.associateWith { RecordingExecutor(it) }
@@ -129,7 +129,7 @@ class ActionGatewayTest {
         val executed = mutableSetOf<Pair<String, ActionType>>()
         val (gw, executors) = gateway(
             "L2",
-            executedChecker = { batch, type -> (batch to type) in executed },
+            executedChecker = { action -> (action.batchId to action.type) in executed },
             logSink = { action, decision -> if (decision == "done") executed.add(action.batchId to action.type) },
         )
         val first = kotlinx.coroutines.runBlocking {
@@ -161,7 +161,7 @@ class ActionGatewayTest {
         val gateway = ActionGateway(
             executors = mapOf(executor.type to executor),
             autonomyProvider = { "L2" },
-            executedChecker = { _, _ -> done },
+            executedChecker = { done },
             logSink = { _, decision -> done = decision == "done" },
         )
         val first = async(start = CoroutineStart.UNDISPATCHED) { gateway.submit(action, true) }

@@ -48,7 +48,9 @@ class RingingActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val ring = ringing.current.value?.takeIf {
-            intent.getStringExtra(AlarmScheduler.EXTRA_PLAN_ID) == it.planId &&
+            intent.getStringExtra(AlarmScheduler.EXTRA_ACCOUNT_KEY) == it.session.accountKey &&
+                intent.getStringExtra(AlarmScheduler.EXTRA_SESSION_ID) == it.session.sessionId &&
+                intent.getStringExtra(AlarmScheduler.EXTRA_PLAN_ID) == it.planId &&
                 intent.getIntExtra(AlarmScheduler.EXTRA_PLAN_VERSION, 0) == it.version &&
                 intent.getLongExtra(AlarmScheduler.EXTRA_TRIGGER_AT, 0) == it.triggerAt
         }

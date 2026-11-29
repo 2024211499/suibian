@@ -90,7 +90,7 @@ class DeploymentTest {
         val gateway = ActionGateway(
             executors = listOf(calendar, reminder).associateBy { it.type },
             autonomyProvider = { "L2" },
-            executedChecker = { _, type -> type in completed },
+            executedChecker = { it.type in completed },
             logSink = { action, decision -> log += "${action.type}:$decision" },
             finishSink = { action, result ->
                 log += "${action.type}:${result.ok}:${result.undoData}"
